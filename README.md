@@ -48,4 +48,4 @@ Local models never send anything off your computer. Messages to Claude, Gemini o
 
 ## License
 
-GPL-3.0. This repo includes [marked](https://github.com/markedjs/marked) (MIT) and [DOMPurify](https://github.com/cure53/DOMPurify) (Apache-2.0 or MPL-2.0). Their licenses are in `src/renderer/vendor`.
+AGPL-3.0. This repo includes [marked](https://github.com/markedjs/marked) (MIT) and [DOMPurify](https://github.com/cure53/DOMPurify) (Apache-2.0 or MPL-2.0). Their licenses are in `src/renderer/vendor`.
