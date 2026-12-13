@@ -552,6 +552,7 @@ async function routeFor(chat, question, signal, onStep) {
   const need = A.needsOf(question, MAX_FILE_CHARS)
   const why = []
   if (need.scriptSkill) { need.tools = true; why.push(`the ${question.skill} skill runs scripts, which needs Claude`) }
+  else if (A.pointsAtLocalFiles(question)) { need.tools = true; why.push('it refers to files on this computer that aren\'t attached, and only Claude can open them') }
   if (need.long) why.push('an attached file is too long for the local models')
   if (need.images) why.push('it has images, so only models that read images')
   let level = 'moderate', code = false
@@ -601,11 +602,16 @@ async function cloudAllowed(chat, reply, info, reason, signal) {
   saveRun(chat); send('chat:changed', { chatId: chat.id })
   return choice === 'once' || choice === 'chat'
 }
-async function autoVerdict(chat, question, answerText, signal) {
+// What the answering model was told besides the question: chat/project instructions and any skills.
+function givenTo(chat, info, question) {
+  const skills = info.kind === 'ollama' ? [...new Set([...(info.skills || []), ...(question.skill ? [question.skill] : [])])] : (question.skill ? [question.skill] : [])
+  return [effective(chat).instructions, ...skills.map(n => `Skill "${n}":\n${B.skillText(n) || ''}`)].filter(Boolean).join('\n\n')
+}
+async function autoVerdict(chat, question, answerText, signal, answeredBy) {
   const id = autoRouterId()
   if (!id) return { adequate: true }
   const info = modelInfo(id)
-  const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: A.checkPrompt(userContent(question, { inlineFiles: true }), answerText) }], ctx: 32768, format: A.CHECK_SCHEMA, onText: () => {}, signal })
+  const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: A.checkPrompt(userContent(question, { inlineFiles: true }), answerText, givenTo(chat, answeredBy, question)) }], ctx: 32768, format: A.CHECK_SCHEMA, onText: () => {}, signal })
   try { return JSON.parse(r.text.trim().replace(/^```(?:json)?|```$/g, '')) } catch { return { adequate: true } }
 }
 async function autoAnswer(chat, reply, ac) {
@@ -644,7 +650,7 @@ async function autoAnswer(chat, reply, ac) {
       const last = i === route.list.length - 1
       if (!getSettings().autoCheck || last || info.kind === 'claude') break
       step(`Checking ${info.label}'s answer`)
-      const v = await autoVerdict(chat, question, reply.text, signal)
+      const v = await autoVerdict(chat, question, reply.text, signal, info)
       if (signal.aborted) break
       if (v.adequate !== false) { reply.auto.checked = true; break }
       reason = `${info.label}'s answer fell short: ${v.problem || 'the check failed it'}`

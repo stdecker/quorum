@@ -48,7 +48,7 @@ level:
 - "simple": rewording, short summaries, quick factual or definitional questions, formatting, short emails.
 - "moderate": analysis or statistics code, summarizing a paper with its numbers, structured drafting, explaining methods, short reviews.
 - "hard": long multi-step reasoning, reviewing a whole manuscript or grant, subtle statistics or study design, anything where a wrong answer is costly.
-tools: true only if doing it needs to create, edit or save files on the computer, run code or scripts, open files that are not attached below, or search the web or literature databases (PubMed, Zotero, bioRxiv). Reading the attached files does not need tools.
+tools: true if doing it needs to create, edit or save files on the computer, run code or scripts, open files that are not attached below, or search the web or literature databases (PubMed, Zotero, bioRxiv). A request about "this program", "my project", "the code", "my folder" or "my files" with nothing attached needs tools, because the model has to open those files itself. Reading the attached files does not need tools.
 code: true if the main output is code.
 why: one short phrase, such as "short rewrite, no tools needed".
 
@@ -59,9 +59,15 @@ ${question.text.slice(0, 4000)}`
 }
 
 const CHECK_SCHEMA = { type: 'object', required: ['adequate', 'problem'], properties: { adequate: { type: 'boolean' }, problem: { type: 'string' } } }
-function checkPrompt(questionText, answer) {
+// Requests that point at files on this computer without attaching them.
+const LOCAL_REF = /\b(this|my|our|the) (program|app|application|project|repo|repository|codebase|code base|folder|directory|source code|scripts?|files?)\b/i
+function pointsAtLocalFiles(question) {
+  const docs = (question.files || []).filter(f => !f.image)
+  return !docs.length && question.text.length < 2000 && !/```/.test(question.text) && LOCAL_REF.test(question.text)
+}
+function checkPrompt(questionText, answer, given = '') {
   return `You decide whether an AI answer is good enough to give the user, or whether a stronger model should try instead.
-
+${given ? `\nThe answering model was given these instructions by the user. Following them, or mentioning them, is correct and not made up:\n${given.slice(0, 6000)}\n` : ''}
 Fail it only for a real problem:
 - it doesn't do what was asked, or skips part of the request
 - it is cut off, empty, or refuses or says it can't
@@ -78,4 +84,4 @@ Answer:
 ${answer.slice(0, 16000)}`
 }
 
-module.exports = { strength, MIN, needsOf, eligible, ROUTE_SCHEMA, routePrompt, CHECK_SCHEMA, checkPrompt }
+module.exports = { pointsAtLocalFiles, strength, MIN, needsOf, eligible, ROUTE_SCHEMA, routePrompt, CHECK_SCHEMA, checkPrompt }
