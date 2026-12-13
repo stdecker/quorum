@@ -1010,6 +1010,17 @@ app.whenReady().then(() => {
     return r.canceled ? null : r.filePaths[0]
   })
   handle('connectors:list', fresh => B.listConnectors(getSettings().defaultCwd, !!fresh))
+  // GitHub, git: who is signed in (through the GitHub CLI) and whether git is installed.
+  const run = (cmd, args) => new Promise(res => execFile(cmd, args, { windowsHide: true, timeout: 15000 }, (err, out, errOut) => res({ ok: !err, out: String(out || '').trim(), err: String(errOut || err?.message || '').trim(), missing: err?.code === 'ENOENT' })))
+  handle('sources:status', async () => {
+    const [gh, git] = await Promise.all([run('gh', ['api', 'user', '--jq', '.login']), run('git', ['--version'])])
+    return { gh: gh.missing ? 'missing' : gh.ok ? 'in' : 'out', login: gh.ok ? gh.out : '', git: git.ok ? git.out.replace(/^git version /, '') : '' }
+  })
+  handle('sources:githubSignIn', async () => {
+    const { spawn } = require('node:child_process')
+    spawn('cmd.exe', ['/k', 'gh auth login --web --hostname github.com --git-protocol https && echo. && echo Signed in. You can close this window and press "Check again" in Quorum.'], { detached: true, stdio: 'ignore', windowsHide: false }).unref()
+    return true
+  })
   handle('settings:defaults', () => ({ compareRules: B.COMPARE_RULES, checkRules: B.CHECK_RULES, starters: DEFAULT_SETTINGS.starters, permissionLevels: DEFAULT_SETTINGS.permissionLevels, autoLadder: DEFAULT_SETTINGS.autoLadder }))
   handle('ollama:pull', name => {
     if (pulls.has(name)) return true

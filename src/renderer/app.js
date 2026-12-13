@@ -1048,7 +1048,15 @@ async function addLevel() {
 
 // ---------- connectors ----------
 let connCache = null
+async function renderSources() {
+  const s = await window.hub.sources()
+  $('#ghStatus').textContent = s.gh === 'missing' ? 'The GitHub CLI isn\'t installed. Public repositories still work; install it from cli.github.com for private ones.'
+    : s.gh === 'in' ? `Signed in as ${s.login}. Your private repositories are readable.` : 'Not signed in. Public repositories work; sign in for private ones.'
+  $('#ghSignIn').hidden = s.gh !== 'out'
+  $('#gitStatus').textContent = s.git ? `git ${s.git} installed: clone and pull from GitHub, GitLab, Bitbucket, Codeberg or any git address.` : 'git isn\'t installed, so repositories can\'t be cloned (GitHub files can still be read).'
+}
 async function renderConnectors(fresh = false) {
+  renderSources()
   const box = $('#connList')
   const custom = Array.isArray(state.settings.connectors)
   $('#connMode').value = custom ? 'custom' : 'auto'
@@ -1248,6 +1256,8 @@ function wire() {
   $('#connMode').onchange = e => saveSetting({ connectors: e.target.value === 'custom' ? (connCache || []).filter(c => c.research).map(c => c.name) : null }).then(() => renderConnectors())
   $('#connSearch').addEventListener('input', () => renderConnectors())
   $('#connRefresh').onclick = () => renderConnectors(true)
+  $('#ghRecheck').onclick = () => renderSources()
+  $('#ghSignIn').onclick = () => window.hub.githubSignIn()
   $('#addStarter').onclick = async () => { await saveSetting({ starters: [...(state.settings.starters || []), { title: '', text: '', modelId: null }] }); renderStarters(); $('#starterList').lastElementChild?.querySelector('.st-title')?.focus() }
   $('#resetStarters').onclick = async () => { if (!confirm('Put the start screen cards back to the defaults?')) return; const d = await defaults(); await saveSetting({ starters: d.starters }); renderStarters(); if (!state.chat) renderThread() }
   $('#settingsSearch').addEventListener('input', e => searchSettings(e.target.value))

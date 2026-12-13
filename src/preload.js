@@ -30,6 +30,8 @@ contextBridge.exposeInMainWorld('hub', {
   usage: () => invoke('usage:summary'),
   skills: () => invoke('skills:list'),
   connectors: fresh => invoke('connectors:list', fresh),
+  sources: () => invoke('sources:status'),
+  githubSignIn: () => invoke('sources:githubSignIn'),
   deckInfo: () => invoke('deck:info'),
   addTemplate: arg => invoke('deck:addTemplate', arg),
   buildDeck: (chatId, msgId) => invoke('deck:build', { chatId, msgId }),

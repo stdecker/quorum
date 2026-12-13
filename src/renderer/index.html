@@ -162,6 +162,13 @@
           <div class="row"><input id="connSearch" placeholder="Search connectors..."><button class="btn" id="connRefresh">Refresh list</button></div>
           <div id="connList" class="checks conn-list"></div>
           <p class="muted small-print">To add a new connector, connect it in Claude (claude.ai or Claude Code), then press Refresh list.</p>
+          <h3 class="pane-sub">Code and data sources for every model</h3>
+          <p class="muted small-print">Local models reach these with their own tools (Claude has its own). They're on when "Local models can use the web" is ticked under Permissions.</p>
+          <div class="source-row"><b>GitHub</b><span id="ghStatus" class="muted">Checking...</span><button class="btn" id="ghSignIn">Sign in</button><button class="btn" id="ghRecheck">Check again</button></div>
+          <div class="source-row"><b>Git hosts</b><span id="gitStatus" class="muted">Checking...</span></div>
+          <div class="source-row"><b>Zenodo</b><span class="muted">Public records: search and download, no sign-in needed.</span></div>
+          <div class="source-row"><b>Web</b><span class="muted">Search (DuckDuckGo) and any web page, including OSF, figshare and Dryad files.</span></div>
+          <p class="muted small-print">Signing in opens a window that runs GitHub's own sign-in in your browser; Quorum never sees your password. Access from Quorum is read-only (reading, cloning, pulling and downloading); pushing and pull requests go through Claude.</p>
         </section>
         <section data-pane="quorum">
           <p class="muted small-print">Ask the quorum sends one message to several models at once and shows the answers side by side. Turn it on with the Venn button next to the model picker.</p>
