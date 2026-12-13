@@ -53,8 +53,40 @@ const judgeLabel = () => modelById(judgeId()).label
 
 // ---------- markdown, images, files ----------
 marked.setOptions({ gfm: true, breaks: false })
+// Models often write symbols as LaTeX ($\rightarrow$, $\pm$, $p < 0.05$). Turn the common ones into plain characters;
+// code blocks and inline code are left alone, and $ amounts without LaTeX stay as they are.
+const TEX = { rightarrow: '→', Rightarrow: '⇒', leftarrow: '←', Leftarrow: '⇐', leftrightarrow: '↔', to: '→', uparrow: '↑', downarrow: '↓', mapsto: '↦',
+  longrightarrow: '⟶', implies: '⇒', iff: '⇔', pm: '±', mp: '∓', times: '×', div: '÷', cdot: '·', le: '≤', leq: '≤', ge: '≥', geq: '≥', ne: '≠', neq: '≠',
+  approx: '≈', sim: '∼', equiv: '≡', propto: '∝', infty: '∞', degree: '°', circ: '°', sqrt: '√', sum: '∑', prod: '∏', int: '∫', partial: '∂', nabla: '∇',
+  in: '∈', notin: '∉', subset: '⊂', cup: '∪', cap: '∩', forall: '∀', exists: '∃', neg: '¬', land: '∧', lor: '∨', ldots: '…', dots: '…', cdots: '⋯',
+  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε', zeta: 'ζ', eta: 'η', theta: 'θ', kappa: 'κ', lambda: 'λ', mu: 'μ', nu: 'ν',
+  xi: 'ξ', pi: 'π', rho: 'ρ', sigma: 'σ', tau: 'τ', phi: 'φ', varphi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω', Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ',
+  Sigma: 'Σ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω', checkmark: '✓', star: '★', bullet: '•', prime: '′', '%': '%', '&': '&', '$': '$', ',': ' ', ';': ' ', quad: '  ', ' ': ' ' }
+const SUP = { 0: '⁰', 1: '¹', 2: '²', 3: '³', 4: '⁴', 5: '⁵', 6: '⁶', 7: '⁷', 8: '⁸', 9: '⁹', '+': '⁺', '-': '⁻', '−': '⁻', n: 'ⁿ', i: 'ⁱ', '(': '⁽', ')': '⁾', '=': '⁼' }
+const SUB = { 0: '₀', 1: '₁', 2: '₂', 3: '₃', 4: '₄', 5: '₅', 6: '₆', 7: '₇', 8: '₈', 9: '₉', '+': '₊', '-': '₋', '(': '₍', ')': '₎', '=': '₌' }
+function texToText(t) {
+  let s = t
+  for (let i = 0; i < 3; i++) s = s.replace(/\\(?:text|mathrm|mathbf|textbf|mathit|textit|operatorname|mathsf|mbox)\{([^{}]*)\}/g, '$1')
+  s = s.replace(/\\frac\{([^{}]*)\}\{([^{}]*)\}/g, (_, a, b) => `${/^\w+$/.test(a) ? a : `(${a})`}/${/^\w+$/.test(b) ? b : `(${b})`}`)
+  s = s.replace(/\\sqrt\{([^{}]*)\}/g, '√($1)')
+  s = s.replace(/\\([A-Za-z]+|[%&$,; ])/g, (m, c) => TEX[c] ?? m)
+  const conv = (body, map, mark) => [...body].every(ch => map[ch]) ? [...body].map(ch => map[ch]).join('') : `${mark}(${body})`
+  s = s.replace(/\^\{([^{}]*)\}|\^(\w)/g, (_, a, b) => conv(a ?? b, SUP, '^'))
+  s = s.replace(/_\{([^{}]*)\}|_(\d)/g, (_, a, b) => conv(a ?? b, SUB, '_'))
+  return s.replace(/[{}]/g, '').replace(/\\left|\\right/g, '')
+}
+function fixMath(text) {
+  return String(text || '').split(/(```[\s\S]*?(?:```|$)|`[^`\n]*`)/).map((part, i) => {
+    if (i % 2) return part
+    return part
+      .replace(/\$\$([\s\S]+?)\$\$/g, (m, body) => (/[\\^_{}]/.test(body) ? texToText(body.trim()) : m))
+      .replace(/\\\(([\s\S]+?)\\\)/g, (_, body) => texToText(body))
+      .replace(/\$([^$\n]{1,200}?)\$/g, (m, body) => (/\\[A-Za-z]|[\^_]\{?|^[A-Za-z]$|[<>=]/.test(body) && !/^\s|\s$/.test(body) ? texToText(body) : m))
+      .replace(/\\(rightarrow|leftarrow|Rightarrow|leftrightarrow|to|pm|times|leq|geq|le|ge|approx|neq|mu|alpha|beta|degree)\b/g, (m, c) => TEX[c] ?? m)
+  }).join('')
+}
 function md(text) {
-  const html = DOMPurify.sanitize(marked.parse(text || ''), { USE_PROFILES: { html: true }, ALLOWED_URI_REGEXP: /^(?:https?|file|data|mailto):|^[A-Za-z]:[\\/]/i })
+  const html = DOMPurify.sanitize(marked.parse(fixMath(text)), { USE_PROFILES: { html: true }, ALLOWED_URI_REGEXP: /^(?:https?|file|data|mailto):|^[A-Za-z]:[\\/]/i })
   const box = el('div', 'body', html)
   box.querySelectorAll('pre').forEach(pre => {
     const b = el('button', 'copy-code', 'Copy')

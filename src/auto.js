@@ -41,7 +41,28 @@ const ROUTE_SCHEMA = {
     tools: { type: 'boolean' }, code: { type: 'boolean' }, why: { type: 'string' },
   },
 }
-function routePrompt(question, files, earlier) {
+// Folders the user pointed at by typing a full path (C:\...). A file's folder counts, and so does
+// the project it sits in (the nearest parent with .git, package.json or pyproject.toml, up to 5 levels).
+function typedDirs(texts) {
+  const out = new Set()
+  for (const t of texts) for (const m of String(t || '').matchAll(/[A-Za-z]:\\[^\s`"'<>|*?\r\n]*/g)) {
+    let p = m[0].replace(/[.,;:)\]]+$/, '')
+    try {
+      if (!fs.existsSync(p)) continue
+      let dir = fs.statSync(p).isDirectory() ? p : path.dirname(p)
+      out.add(path.resolve(dir))
+      for (let up = dir, i = 0; i < 5; i++) {
+        if (['.git', 'package.json', 'pyproject.toml'].some(f => fs.existsSync(path.join(up, f)))) { out.add(path.resolve(up)); break }
+        const parent = path.dirname(up); if (parent === up) break; up = parent
+      }
+    } catch {}
+  }
+  return [...out]
+}
+// Words that mean the earlier turn's work continues ("now try it", "make these changes").
+const FOLLOW_ON = /^(now |ok,? |okay,? |yes,? |go ahead|try|do it|make (these|those|the) changes|can you (make|do|fix|change|apply|implement))/i
+
+function routePrompt(question, files, earlier, context = '') {
   return `You route requests to AI models. Classify this request. Reply with JSON only.
 
 level:
@@ -52,7 +73,7 @@ tools: true if doing it needs to create, edit or save files on the computer, run
 code: true if the main output is code.
 why: one short phrase, such as "short rewrite, no tools needed".
 
-${earlier ? 'This is a follow-up in an ongoing chat.\n' : ''}Attached files: ${files || 'none'}
+${earlier ? `This is a follow-up in an ongoing chat. Judge it with the earlier messages in mind: a short follow-up such as "now try it" or "make these changes" continues the earlier task and needs what it needed.\n${context ? `\nEarlier in the chat:\n${context}\n` : ''}` : ''}Attached files: ${files || 'none'}
 
 Request:
 ${question.text.slice(0, 4000)}`
@@ -65,23 +86,26 @@ function pointsAtLocalFiles(question) {
   const docs = (question.files || []).filter(f => !f.image)
   return !docs.length && question.text.length < 2000 && !/```/.test(question.text) && LOCAL_REF.test(question.text)
 }
-function checkPrompt(questionText, answer, given = '') {
+function checkPrompt(questionText, answer, given = '', { context = '', folders = false } = {}) {
   return `You decide whether an AI answer is good enough to give the user, or whether a stronger model should try instead.
 ${given ? `\nThe answering model was given these instructions by the user. Following them, or mentioning them, is correct and not made up:\n${given.slice(0, 6000)}\n` : ''}
 Fail it only for a real problem:
 - it doesn't do what was asked, or skips part of the request
-- it is cut off, empty, or refuses or says it can't
+- it is cut off, empty, or refuses or says it can't${folders ? `
+- it says it can't see, open or access files, folders, programs or code, or asks the user to upload or paste them: this model can open files on the user's computer with its tools, so such an answer means it didn't try` : ''}
+- it says it can't do something (edit files, write code, make the changes) that the user asked it to do
+- it says it will look at, explore or do something but ends without the result
 - it has clear factual, math, code or statistics errors
 - it states numbers or facts about the attached material that the material doesn't contain
 Style, tone and length are not reasons to fail it. When unsure, pass it.
 
 Reply with JSON: "adequate" (true or false) and "problem" (one sentence naming what's wrong; empty when adequate).
 
-Request (with any attached material):
+${context ? `Earlier in the chat:\n${context}\n\n` : ''}Request (with any attached material):
 ${questionText.slice(0, 24000)}
 
 Answer:
 ${answer.slice(0, 16000)}`
 }
 
-module.exports = { pointsAtLocalFiles, strength, MIN, needsOf, eligible, ROUTE_SCHEMA, routePrompt, CHECK_SCHEMA, checkPrompt }
+module.exports = { typedDirs, FOLLOW_ON, pointsAtLocalFiles, strength, MIN, needsOf, eligible, ROUTE_SCHEMA, routePrompt, CHECK_SCHEMA, checkPrompt }

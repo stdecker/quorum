@@ -226,7 +226,7 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, onTe
   }
   let shown = '' // text from earlier rounds (before tool calls)
   const seen = new Map() // call signature -> times run
-  let stuck = false
+  let stuck = false, nudged = false
   for (let round = 0; ; round++) {
     const toolsNow = tools && round < 15 && !stuck
     let res
@@ -268,6 +268,13 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, onTe
       if (signal?.aborted) return { text: shown + text, aborted: true }
       throw e
     }
+    // A model that announces it will look at something and then stops gets one push to actually do it.
+    if (!calls.length && toolsNow && !nudged && /\b(I will|I'll|Let me|I am going to|I'm going to)\b[^.]{0,160}\b(start|begin|look|explor|read|list|check|examin|search|open|inspect|review|analy)/i.test(text.slice(-400))) {
+      nudged = true
+      messages.push({ role: 'assistant', content: text }, { role: 'user', content: 'Go ahead and do that now with your tools, then give the full answer.' })
+      if (text.trim()) shown += text.trim() + '\n\n'
+      continue
+    }
     if (!calls.length || !toolsNow) return { text: shown + text }
     messages.push({ role: 'assistant', content: text, tool_calls: calls })
     if (text.trim()) shown += text.trim() + '\n\n'
@@ -288,9 +295,10 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, onTe
 
 // Claude Code headless: loads CLAUDE.md, skills, plugins and MCP servers like a normal session.
 // level: { full } or { commands: ['node', ...] } from the permission levels in Settings. connectors: see connectorRules.
-async function runClaude({ model, prompt, sessionId, cwd, level, connectors = null, system, onText, onActivity, onFile, signal }) {
+async function runClaude({ model, prompt, sessionId, cwd, extraDirs = [], level, connectors = null, system, onText, onActivity, onFile, signal }) {
   level = level || { commands: [] }
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--model', model]
+  for (const d of extraDirs) args.push('--add-dir', d)
   if (sessionId) args.push('--resume', sessionId)
   if (system) args.push('--append-system-prompt', system)
   if (level.full) {
@@ -359,7 +367,7 @@ function agentWorkdir(userData) {
 }
 
 // folder: when set, the CLI works in the chat's folder at the chat's permission level; otherwise read-only in an empty folder.
-async function runCli({ kind, turns, system, images, onText, signal, userData, folder, level }) {
+async function runCli({ kind, turns, system, images, onText, signal, userData, folder, extraDirs = [], level }) {
   const cwd = folder && fs.existsSync(folder) ? folder : agentWorkdir(userData)
   const open = cwd === folder
   // Gemini: reads always; edits at every level (like Claude's); any command only at "allow everything".
@@ -367,8 +375,9 @@ async function runCli({ kind, turns, system, images, onText, signal, userData, f
   // Codex can't limit commands by name: read-only at levels without commands, its workspace sandbox when commands are allowed.
   const cMode = !open ? 'read-only' : level?.full ? 'danger-full-access' : level?.commands?.length ? 'workspace-write' : 'read-only'
   const args = kind === 'gemini'
-    ? [path.join(NPM, '@google', 'gemini-cli', 'bundle', 'gemini.js'), '-p', ' ', '--approval-mode', gMode, '-o', 'text']
-    : [path.join(NPM, '@openai', 'codex', 'bin', 'codex.js'), 'exec', '--sandbox', cMode, '-C', cwd, '--skip-git-repo-check', '--ephemeral',
+    ? [path.join(NPM, '@google', 'gemini-cli', 'bundle', 'gemini.js'), '-p', ' ', '--approval-mode', gMode, '-o', 'text',
+       ...(open ? ['--skip-trust', ...extraDirs.flatMap(d => ['--include-directories', d])] : [])]
+    : [path.join(NPM, '@openai', 'codex', 'bin', 'codex.js'), 'exec', '--sandbox', cMode, '-C', cwd, ...(open ? extraDirs.flatMap(d => ['--add-dir', d]) : []), '--skip-git-repo-check', '--ephemeral',
        ...(images || []).flatMap(p => ['-i', p])]
   let text = ''
   const r = await runProcess('node', args, {

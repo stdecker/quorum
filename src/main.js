@@ -259,6 +259,19 @@ function claudePrompt(chat, uptoIndex, { useSession }) {
   return `Earlier in this chat (some answers came from other models in my Quorum app):\n\n${context}\n\n---\n\n${skilled}`
 }
 
+// Folders the user typed as full paths in this chat, up to this answer. They're opened alongside the chat's folder.
+function typedDirsFor(chat, upto) {
+  const cwd = effective(chat).cwd
+  return A.typedDirs(chat.messages.slice(0, upto).filter(m => m.role === 'user').map(m => m.text))
+    .filter(d => !cwd || path.relative(path.resolve(cwd), d).startsWith('..') || path.isAbsolute(path.relative(path.resolve(cwd), d)))
+}
+// A short account of the last exchange, for the router and the check.
+function recentContext(chat, upto) {
+  const before = chat.messages.slice(0, upto - 1).filter(m => m.role === 'user' || m.role === 'assistant').slice(-2)
+  return before.map(m => m.role === 'user' ? `User: ${m.text.slice(0, 600)}` : `Answer (${modelInfo(m.modelId).label}${m.activity?.some(a => /^(Read|Listed|Searched|Ran|Wrote|Edited) /.test(a)) ? ', worked with files' : ''}): ${(m.text || '').slice(0, 500)}`).join('\n')
+}
+const workedWithFiles = m => !!m && (m.activity?.some(a => /^(Read|Listed|Searched|Ran|Wrote|Edited) /.test(a)) || /work with files|files in the chat/.test(m.auto?.why || ''))
+
 // Whether a model works in the chat's folder (Claude always does).
 function usesFolder(info, eff = null) {
   const fa = getSettings().fileAccess
@@ -286,22 +299,26 @@ async function runSlot(chat, slot, info, upto, signal, { useSession }) {
     const big = (question.files || []).find(f => !f.image && f.chars > MAX_FILE_CHARS)
     if (big) throw new Error(`${big.name} is ${big.chars.toLocaleString()} characters, too long for ${info.label}. Use a Claude model for long files.`)
     const skills = [...new Set([...(info.skills || []), ...(question.skill ? [question.skill] : [])])]
-    const tools = usesFolder(info, eff) ? T.makeTools({ root: eff.cwd, level: levelOf(eff.permission), readDoc: extractText, onFile, signal }) : null
+    const extra = typedDirsFor(chat, upto)
+    const tools = usesFolder(info, eff) ? T.makeTools({ root: eff.cwd, extraRoots: extra, level: levelOf(eff.permission), readDoc: extractText, onFile, signal }) : null
     const canRun = tools?.defs.some(d => d.function.name === 'run_command')
-    const folderNote = tools && `You can work with files in the folder ${eff.cwd} using your tools (list, read, search and edit files${canRun ? ', and run allowed commands' : ''}). When the request is about a program, project or files there, look at them with the tools before answering instead of guessing. Paths are relative to that folder.${canRun ? '' : ' You cannot run commands or scripts at this chat\'s permission level; if a step needs one, say so in your answer instead of trying.'}`
+    const isProject = d => ['.git', 'package.json', 'pyproject.toml'].some(f => fs.existsSync(path.join(d, f)))
+    const projects = extra.filter(isProject)
+    const pointed = extra.length ? ` The user also pointed you to ${extra.join(', ')} (use full paths there).${projects.length ? ` ${projects.join(', ')} ${projects.length > 1 ? 'are project folders' : 'is a project folder'} with the source code: to understand or change a program, start there (README, package.json or pyproject.toml, then the source files), not in its build or dist output, which holds packaged files you can't read.` : ''}` : ''
+    const folderNote = tools && `You can work with files in the folder ${eff.cwd} using your tools.${pointed} Your tools list, read, search and edit files${canRun ? ' and run allowed commands' : ''}. When the request is about a program, project or files there, look at them with the tools before answering instead of guessing. Paths are relative to that folder.${canRun ? '' : ' You cannot run commands or scripts at this chat\'s permission level; if a step needs one, say so in your answer instead of trying.'}`
     const system = [eff.instructions, folderNote, ...skills.map(B.skillText)].filter(Boolean).join('\n\n')
     return B.runOllama({ model: info.model, turns: historyTurns(chat, upto, { vision: info.vision }), system, ctx: info.ctx, think: info.think, tools, onText, onActivity, signal })
   }
   if (info.kind === 'claude') {
     const r = await B.runClaude({ model: info.model, prompt: claudePrompt(chat, upto, { useSession }), sessionId: useSession ? chat.claudeSessionId : null,
-      cwd: eff.cwd, level: levelOf(eff.permission), connectors: getSettings().connectors, system: eff.instructions, onText, onActivity, onFile, signal })
+      cwd: eff.cwd, extraDirs: typedDirsFor(chat, upto), level: levelOf(eff.permission), connectors: getSettings().connectors, system: eff.instructions, onText, onActivity, onFile, signal })
     if (useSession && r.sessionId) { chat.claudeSessionId = r.sessionId; chat.claudeSyncedCount = upto + 1 }
     return r
   }
   const turns = historyTurns(chat, upto, { vision: false })
   if (question.skill) turns[turns.length - 1].content = `Use the ${question.skill} skill.\n\n${turns.at(-1).content}`
   return B.runCli({ kind: info.kind, turns, system: eff.instructions, images: info.kind === 'codex' ? images.map(f => f.path) : [],
-    ...(usesFolder(info, eff) ? { folder: eff.cwd, level: levelOf(eff.permission) } : {}),
+    ...(usesFolder(info, eff) ? { folder: eff.cwd, extraDirs: typedDirsFor(chat, upto), level: levelOf(eff.permission) } : {}),
     onText, signal, userData: USER() })
 }
 
@@ -569,6 +586,15 @@ async function routeFor(chat, question, signal, onStep) {
   need.toolOK = m => usesFolder(m)
   if (need.scriptSkill) { need.tools = true; need.toolOK = m => m.kind === 'claude'; why.push(`the ${question.skill} skill runs scripts, which needs Claude`) }
   else if (A.pointsAtLocalFiles(question)) { need.tools = true; why.push('it refers to files in the chat\'s folder that aren\'t attached') }
+  else if (A.typedDirs([question.text]).length) { need.tools = true; why.push('it points to a folder or file on this computer') }
+  else {
+    // A short follow-up to an answer that worked with files carries on that work.
+    const qi = chat.messages.indexOf(question)
+    const answers = chat.messages.slice(0, qi).filter(m => m.role === 'assistant')
+    const filesBefore = answers.slice(-3).some(workedWithFiles) || typedDirsFor(chat, qi).length > 0
+    const short = question.text.length < 120 && workedWithFiles(answers.at(-1))
+    if (filesBefore && (short || A.FOLLOW_ON.test(question.text.trim()))) { need.tools = true; why.push('it continues earlier work with files') }
+  }
   if (need.long) why.push('an attached file is too long for the local models')
   if (need.images) why.push('it has images, so only models that read images')
   let level = 'moderate', code = false
@@ -578,7 +604,7 @@ async function routeFor(chat, question, signal, onStep) {
     const files = (question.files || []).map(f => `${f.name}${f.image ? ' (image)' : f.chars ? ` (${f.chars.toLocaleString()} characters)` : ''}`).join(', ')
     try {
       const info = modelInfo(router)
-      const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: A.routePrompt(question, files, chat.messages.indexOf(question) > 0) }], ctx: 8192, format: A.ROUTE_SCHEMA, onText: () => {}, signal })
+      const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: A.routePrompt(question, files, chat.messages.indexOf(question) > 0, recentContext(chat, chat.messages.indexOf(question) + 1)) }], ctx: 8192, format: A.ROUTE_SCHEMA, onText: () => {}, signal })
       const v = JSON.parse(r.text.trim().replace(/^```(?:json)?|```$/g, ''))
       if (A.MIN[v.level]) level = v.level
       code = !!v.code
@@ -628,7 +654,9 @@ async function autoVerdict(chat, question, answerText, signal, answeredBy) {
   const id = autoRouterId()
   if (!id) return { adequate: true }
   const info = modelInfo(id)
-  const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: A.checkPrompt(userContent(question, { inlineFiles: true }), answerText, givenTo(chat, answeredBy, question)) }], ctx: 32768, format: A.CHECK_SCHEMA, onText: () => {}, signal })
+  const qi = chat.messages.indexOf(question)
+  const prompt = A.checkPrompt(userContent(question, { inlineFiles: true }), answerText, givenTo(chat, answeredBy, question), { context: recentContext(chat, qi + 1), folders: usesFolder(answeredBy, effective(chat)) })
+  const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], ctx: 32768, format: A.CHECK_SCHEMA, onText: () => {}, signal })
   try { return JSON.parse(r.text.trim().replace(/^```(?:json)?|```$/g, '')) } catch { return { adequate: true } }
 }
 async function autoAnswer(chat, reply, ac) {

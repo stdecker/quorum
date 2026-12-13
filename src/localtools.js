@@ -26,16 +26,17 @@ function toolDefs({ edit, commands }) {
 }
 
 // root: the chat's folder. level: { full, commands[] }. readDoc(file): text of PDF/Word/other docs.
-function makeTools({ root, level, readDoc, onFile, signal }) {
+function makeTools({ root, extraRoots = [], level, readDoc, onFile, signal }) {
   root = path.resolve(root)
+  const roots = [root, ...extraRoots.map(r => path.resolve(r))]
   const commands = level?.full ? 'all' : (level?.commands?.length ? level.commands : null)
+  const within = (base, abs) => { const r = path.relative(base, abs); return !r.startsWith('..') && !path.isAbsolute(r) }
   const inside = rel => {
     const abs = path.resolve(root, rel || '.')
-    const r = path.relative(root, abs)
-    if (r.startsWith('..') || path.isAbsolute(r)) throw new Error(`${rel} is outside the working folder (${root}). Only files inside it can be used.`)
+    if (!roots.some(b => within(b, abs))) throw new Error(`${rel} is outside the folders you can use (${roots.join('; ')}).`)
     return abs
   }
-  const show = abs => path.relative(root, abs) || '.'
+  const show = abs => (within(root, abs) ? path.relative(root, abs) || '.' : abs)
 
   const run = {
     list_files({ path: rel = '.', depth = 2 }) {
