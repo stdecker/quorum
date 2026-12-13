@@ -1,0 +1,383 @@
+// Model backends. Each `run*` streams text through onText and resolves the final answer.
+// Local models talk to Ollama on 127.0.0.1 only. Claude, Gemini and ChatGPT run through
+// their own command-line tools, which use the accounts you are already signed into.
+const { spawn } = require('node:child_process')
+const path = require('node:path')
+const os = require('node:os')
+const fs = require('node:fs')
+
+const OLLAMA = 'http://127.0.0.1:11434'
+const HOME = os.homedir()
+const NPM = path.join(process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming'), 'npm', 'node_modules')
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp)$/i
+
+// Fixed models. Local models are added from whatever Ollama has installed.
+const CLOUD_MODELS = [
+  { id: 'claude-sonnet', group: 'Claude', label: 'Claude Sonnet', hint: 'Your skills and plugins. Default for most work.', kind: 'claude', model: 'sonnet', vision: true },
+  { id: 'claude-opus', group: 'Claude', label: 'Claude Opus', hint: 'Hardest reasoning. Can refuse some biology work.', kind: 'claude', model: 'opus', vision: true },
+  { id: 'claude-haiku', group: 'Claude', label: 'Claude Haiku', hint: 'Quick and cheap.', kind: 'claude', model: 'haiku', vision: true },
+  { id: 'gemini', group: 'Other accounts', label: 'Gemini', hint: 'Your Google account. Read-only.', kind: 'gemini' },
+  { id: 'chatgpt', group: 'Other accounts', label: 'ChatGPT (Codex)', hint: 'Your OpenAI account. Read-only.', kind: 'codex' },
+]
+// Older chats saved these ids before local models were discovered automatically.
+const ALIASES = { 'local-26b': 'ollama:gemma4-26b-32k', 'local-fast': 'ollama:gemma4:e4b' }
+const LOCAL_HINTS = {
+  'gemma4-26b-32k': 'Accurate for summaries, scripts, short edits.',
+  'gemma4:e4b': 'Very fast, rough. Check its work.',
+  'phi4:14b': 'Good at reasoning and math, text only.',
+  'qwen3.8:27b': 'Strong all-rounder, slower. Reads images.',
+}
+
+const ollamaName = n => n.replace(/:latest$/, '')
+function prettyLocal(name) {
+  // gemma4-26b-32k -> Gemma4 26B 32k, qwen3.8:27b -> Qwen3.8 27B
+  const [base, tag] = name.split(':')
+  const fix = w => /^\d+(\.\d+)?b$/i.test(w) ? w.toUpperCase() : /^[a-z]/i.test(w) ? w[0].toUpperCase() + w.slice(1) : w
+  const words = base.split(/[-_]/).map(fix).join(' ')
+  return tag ? `${words} ${tag.split('-').map(t => t.toUpperCase()).join('-')}` : words
+}
+
+let localCache = { at: 0, models: [] }
+async function ollamaModels({ fresh } = {}) {
+  if (!fresh && Date.now() - localCache.at < 20_000) return localCache.models
+  let tags
+  try {
+    const r = await fetch(`${OLLAMA}/api/tags`, { signal: AbortSignal.timeout(2500) })
+    tags = (await r.json()).models || []
+  } catch { return localCache.models } // Ollama not running: keep what we knew
+  const models = await Promise.all(tags.map(async t => {
+    const name = ollamaName(t.name)
+    let caps = [], params = t.details?.parameter_size || ''
+    try {
+      const s = await (await fetch(`${OLLAMA}/api/show`, { method: 'POST', body: JSON.stringify({ model: t.name }), signal: AbortSignal.timeout(4000) })).json()
+      caps = s.capabilities || []
+      params = s.details?.parameter_size || params
+    } catch {}
+    return { name, size: t.size, params, vision: caps.includes('vision'), thinking: caps.includes('thinking'), modified: t.modified_at }
+  }))
+  models.sort((a, b) => a.name.localeCompare(b.name))
+  localCache = { at: Date.now(), models }
+  return models
+}
+
+// Full model list for the window, with per-model settings (label, hidden, context, skills) applied.
+async function listModels(localSettings = {}, { includeHidden = false, fresh = false } = {}) {
+  const locals = (await ollamaModels({ fresh })).map(m => {
+    const s = localSettings[m.name] || {}
+    return {
+      id: `ollama:${m.name}`, group: 'Local (free, stays on this PC)', kind: 'ollama', model: m.name,
+      label: s.label || prettyLocal(m.name),
+      hint: s.hint || LOCAL_HINTS[m.name] || `${m.params || 'Local model'}${m.vision ? ', reads images' : ''}.`,
+      vision: m.vision, thinking: m.thinking, params: m.params, size: m.size, hidden: !!s.hidden,
+      ctx: s.ctx || 32768, think: !!s.think, skills: s.skills || [],
+    }
+  }).filter(m => includeHidden || !m.hidden)
+  const claude = CLOUD_MODELS.filter(m => m.kind === 'claude')
+  const other = CLOUD_MODELS.filter(m => m.kind !== 'claude')
+  return [...claude, ...locals, ...other]
+}
+function resolveModelId(id) { return ALIASES[id] || id }
+
+async function pullModel(name, onProgress, signal) {
+  const res = await fetch(`${OLLAMA}/api/pull`, { method: 'POST', body: JSON.stringify({ model: name, stream: true }), signal })
+  if (!res.ok) throw new Error(`Ollama could not pull ${name}: ${(await res.text()).slice(0, 200)}`)
+  const reader = res.body.getReader(), dec = new TextDecoder()
+  let buf = ''
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buf += dec.decode(value, { stream: true })
+    let nl
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl); buf = buf.slice(nl + 1)
+      if (!line.trim()) continue
+      const o = JSON.parse(line)
+      if (o.error) throw new Error(o.error)
+      onProgress({ status: o.status, completed: o.completed, total: o.total })
+    }
+  }
+  localCache.at = 0
+}
+async function deleteModel(name) {
+  const res = await fetch(`${OLLAMA}/api/delete`, { method: 'DELETE', body: JSON.stringify({ model: name }) })
+  if (!res.ok) throw new Error(`Ollama could not remove ${name}: ${(await res.text()).slice(0, 200)}`)
+  localCache.at = 0
+}
+
+// ---------- skills (read from your Claude skills folder) ----------
+const SKILLS_DIR = path.join(HOME, '.claude', 'skills')
+function listSkills() {
+  const out = []
+  try {
+    for (const d of fs.readdirSync(SKILLS_DIR)) {
+      const file = path.join(SKILLS_DIR, d, 'SKILL.md')
+      if (!fs.existsSync(file)) continue
+      const head = fs.readFileSync(file, 'utf8').slice(0, 4000)
+      const fm = head.match(/^---\s*\n([\s\S]*?)\n---/)
+      const get = k => fm?.[1].match(new RegExp(`^${k}:\\s*(.*)$`, 'm'))?.[1].trim().replace(/^["']|["']$/g, '') || ''
+      out.push({ name: get('name') || d, description: get('description'), dir: d })
+    }
+  } catch {}
+  return out.sort((a, b) => a.name.localeCompare(b.name))
+}
+// A skill's instructions as text, for models that have no skill system of their own (local models).
+function skillText(name) {
+  const s = listSkills().find(x => x.name === name || x.dir === name)
+  if (!s) return ''
+  const body = fs.readFileSync(path.join(SKILLS_DIR, s.dir, 'SKILL.md'), 'utf8').replace(/^---[\s\S]*?\n---\s*/, '')
+  return `# Skill: ${s.name}\n${body.trim()}`.slice(0, 24_000)
+}
+
+// ---------- Claude connectors ----------
+// Connectors Claude may use without asking: literature and reference lookups only.
+// Mail, calendar, Drive/Docs, trading, music and anything else stay blocked in Quorum.
+const RESEARCH_MCP = /pubmed|zotero|biorxiv|scite|consensus|chembl|clinical.?trials|c-trials|open.?targets|icd-10|human atlas|elicit|openalex|alphaxiv|scholar/i
+let mcpNames = null
+// Claude Code names a server's tools mcp__<name with anything but letters, digits, _ and - turned into _>__<tool>.
+const mcpRule = name => 'mcp__' + name.replace(/[^A-Za-z0-9_-]/g, '_')
+// Read the connector list from Claude Code's startup message, then stop it before it asks the model anything.
+function listMcpServers(cwd) {
+  if (mcpNames) return Promise.resolve(mcpNames)
+  return new Promise(resolve => {
+    let buf = '', done = false
+    const p = spawn(claudePath(), ['-p', '--output-format', 'stream-json', '--verbose', '--model', 'haiku'], { cwd, windowsHide: true })
+    const finish = names => { if (done) return; done = true; try { p.kill() } catch {} ; if (names) mcpNames = names; resolve(names || []) }
+    p.stdout.on('data', d => {
+      buf += d
+      const lines = buf.split('\n'); buf = lines.pop()
+      for (const line of lines) { try { const j = JSON.parse(line); if (j.type === 'system' && j.subtype === 'init') finish((j.mcp_servers || []).map(s => s.name)) } catch {} }
+    })
+    p.on('error', () => finish(null)); p.on('close', () => finish(null))
+    p.stdin.end('.')
+    setTimeout(() => finish(null), 45000)
+  })
+}
+async function researchToolRules(cwd) {
+  return (await listMcpServers(cwd)).filter(n => RESEARCH_MCP.test(n)).map(mcpRule)
+}
+// The connector list for Settings: every server Claude Code has, marked if it's in the automatic research set.
+async function listConnectors(cwd, fresh) {
+  if (fresh) mcpNames = null
+  return (await listMcpServers(cwd)).map(name => ({ name, research: RESEARCH_MCP.test(name) }))
+}
+// allowed: null means the automatic research set, otherwise the exact list of server names the person picked.
+async function connectorRules(cwd, allowed) {
+  if (!Array.isArray(allowed)) return researchToolRules(cwd)
+  return allowed.map(mcpRule)
+}
+const COMMAND_NAME = /^[A-Za-z0-9_.+-]+$/
+
+function claudePath() {
+  const local = path.join(HOME, '.local', 'bin', 'claude.exe')
+  return fs.existsSync(local) ? local : 'claude'
+}
+
+// Run a child process, feed it stdin, stream stdout lines, and allow cancelling.
+function runProcess(cmd, args, { cwd, stdin, onLine, signal, env }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { cwd, env: { ...process.env, ...env }, windowsHide: true })
+    let out = ''
+    let err = ''
+    let buf = ''
+    const abort = () => child.kill()
+    signal?.addEventListener('abort', abort, { once: true })
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', chunk => {
+      out += chunk
+      if (!onLine) return
+      buf += chunk
+      let nl
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).replace(/\r$/, '')
+        buf = buf.slice(nl + 1)
+        onLine(line)
+      }
+    })
+    child.stderr.on('data', chunk => { err += chunk })
+    child.on('error', e => reject(new Error(`Could not start ${path.basename(cmd)}: ${e.message}`)))
+    child.on('close', code => {
+      signal?.removeEventListener('abort', abort)
+      if (buf && onLine) onLine(buf)
+      if (signal?.aborted) return resolve({ code, out, err, aborted: true })
+      resolve({ code, out, err })
+    })
+    if (stdin !== undefined) child.stdin.end(stdin, 'utf8')
+    else child.stdin.end()
+  })
+}
+
+function transcriptOf(turns, system) {
+  const head = system ? `Instructions to follow:\n${system}\n\n---\n\n` : ''
+  if (turns.length === 1) return head + turns[0].content
+  return head + turns.map(t => `${t.role === 'user' ? 'User' : 'Assistant'}: ${t.content}`).join('\n\n') +
+    '\n\nAnswer the last User message.'
+}
+
+// turns: [{ role, content, images?: [absolute paths] }]
+async function runOllama({ model, turns, system, ctx, think, onText, signal }) {
+  const messages = []
+  if (system) messages.push({ role: 'system', content: system })
+  for (const t of turns) {
+    const m = { role: t.role, content: t.content }
+    if (t.images?.length) m.images = t.images.map(p => fs.readFileSync(p).toString('base64'))
+    messages.push(m)
+  }
+  let res
+  try {
+    res = await fetch(`${OLLAMA}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, stream: true, think: !!think, messages, options: { temperature: 0.2, ...(ctx ? { num_ctx: ctx } : {}) } }),
+      signal,
+    })
+  } catch (e) {
+    if (signal?.aborted) return { text: '', aborted: true }
+    throw new Error('Could not reach Ollama. Is it running? It should be in the system tray.')
+  }
+  if (!res.ok) throw new Error(`Ollama answered ${res.status}: ${(await res.text()).slice(0, 300)}`)
+  const reader = res.body.getReader()
+  const dec = new TextDecoder()
+  let buf = ''
+  let text = ''
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buf += dec.decode(value, { stream: true })
+      let nl
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl)
+        buf = buf.slice(nl + 1)
+        if (!line.trim()) continue
+        const o = JSON.parse(line)
+        if (o.error) throw new Error(`Ollama: ${o.error}`)
+        const piece = o.message?.content ?? ''
+        if (piece) { text += piece; onText(text) }
+      }
+    }
+  } catch (e) {
+    if (signal?.aborted) return { text, aborted: true }
+    throw e
+  }
+  return { text }
+}
+
+// Claude Code headless: loads CLAUDE.md, skills, plugins and MCP servers like a normal session.
+// level: { full } or { commands: ['node', ...] } from the permission levels in Settings. connectors: see connectorRules.
+async function runClaude({ model, prompt, sessionId, cwd, level, connectors = null, system, onText, onActivity, onFile, signal }) {
+  level = level || { commands: [] }
+  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--model', model]
+  if (sessionId) args.push('--resume', sessionId)
+  if (system) args.push('--append-system-prompt', system)
+  if (level.full) {
+    args.push('--permission-mode', 'bypassPermissions')
+  } else {
+    // Every level: read, search, edit files in the working folder, use skills, web and the allowed connectors.
+    // A level's commands are added as Bash(<command>:*); any other command stays blocked.
+    const tools = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'NotebookEdit', 'Skill', 'WebSearch', 'WebFetch', 'TodoWrite', 'ToolSearch', ...await connectorRules(cwd, connectors)]
+    for (const c of level.commands || []) if (COMMAND_NAME.test(c)) tools.push(`Bash(${c}:*)`)
+    args.push('--permission-mode', 'acceptEdits', '--allowedTools', tools.join(','))
+  }
+  let text = ''
+  let newSession = sessionId || null
+  let cost = null
+  let errorText = null
+  const r = await runProcess(claudePath(), args, {
+    cwd, stdin: prompt, signal,
+    onLine: line => {
+      let o
+      try { o = JSON.parse(line) } catch { return }
+      if (o.session_id) newSession = o.session_id
+      if (o.type === 'stream_event' && o.event?.type === 'content_block_delta' && o.event.delta?.type === 'text_delta') {
+        text += o.event.delta.text
+        onText(text)
+      } else if (o.type === 'stream_event' && o.event?.type === 'message_start' && text && !text.endsWith('\n\n')) {
+        text += '\n\n'
+      } else if (o.type === 'assistant') {
+        for (const b of o.message?.content ?? []) {
+          if (b.type !== 'tool_use') continue
+          onActivity?.(describeTool(b))
+          const f = b.input?.file_path || b.input?.notebook_path
+          if (f && (b.name === 'Write' || b.name === 'Edit' || b.name === 'NotebookEdit')) onFile?.(path.resolve(cwd, f))
+        }
+      } else if (o.type === 'result') {
+        cost = o.total_cost_usd ?? null
+        if (o.is_error) errorText = o.result || 'Claude Code reported an error.'
+        else if (o.result && !text.trim()) { text = o.result; onText(text) }
+      }
+    },
+  })
+  if (r.aborted) return { text, sessionId: newSession, aborted: true, cost }
+  if (errorText) throw new Error(errorText)
+  if (r.code !== 0 && !text) throw new Error(`Claude Code exited with ${r.code}. ${r.err.slice(-500)}`)
+  return { text, sessionId: newSession, cost }
+}
+
+function describeTool(b) {
+  const i = b.input || {}
+  switch (b.name) {
+    case 'Skill': return `Using skill: ${i.skill ?? ''}`
+    case 'Read': return `Reading ${path.basename(i.file_path ?? '')}`
+    case 'Write': return `Writing ${path.basename(i.file_path ?? '')}`
+    case 'Edit': return `Editing ${path.basename(i.file_path ?? '')}`
+    case 'Glob': case 'Grep': return `Searching files`
+    case 'Bash': return `Running ${String(i.command ?? '').split(/\s+/).slice(0, 3).join(' ')}`
+    case 'WebSearch': return `Searching the web: ${i.query ?? ''}`
+    case 'WebFetch': return `Reading a web page`
+    default: return b.name.startsWith('mcp__') ? `Using ${b.name.split('__')[1]}: ${b.name.split('__').slice(2).join(' ')}` : `Using ${b.name}`
+  }
+}
+
+function agentWorkdir(userData) {
+  const dir = path.join(userData, 'agent-workdir')
+  fs.mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+async function runCli({ kind, turns, system, images, onText, signal, userData }) {
+  const cwd = agentWorkdir(userData)
+  const args = kind === 'gemini'
+    ? [path.join(NPM, '@google', 'gemini-cli', 'bundle', 'gemini.js'), '-p', ' ', '--approval-mode', 'plan', '-o', 'text']
+    : [path.join(NPM, '@openai', 'codex', 'bin', 'codex.js'), 'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral',
+       ...(images || []).flatMap(p => ['-i', p])]
+  let text = ''
+  const r = await runProcess('node', args, {
+    cwd, stdin: transcriptOf(turns, system), signal,
+    onLine: line => {
+      if (kind === 'gemini' && /^(Warning: 256-color|Ripgrep is not available)/.test(line)) return
+      text += (text ? '\n' : '') + line
+      onText(text)
+    },
+  })
+  if (r.aborted) return { text, aborted: true }
+  if (r.code !== 0) {
+    const name = kind === 'gemini' ? 'Gemini CLI' : 'Codex CLI'
+    throw new Error(`${name} exited with ${r.code}: ${(r.err || r.out).slice(-500)}\nIf it asks you to sign in, run "${kind}" once in a terminal.`)
+  }
+  return { text: text.trim() }
+}
+
+const CHECK_RULES = `You are checking an answer written by another AI model for a life-science researcher.
+Compare the answer with the question and, if given, the attached files.
+Report only real problems: wrong or changed numbers, n or p values; claims not in the source;
+important omissions (for example a dropped non-significant result); code that would not run or
+computes the wrong thing; instructions in the question that were not followed.
+Quote the exact text for each problem and give the correction. Do not rewrite the whole answer
+and do not comment on style. If there are no problems, reply only: "Looks good."`
+
+const COMPARE_RULES = `Several AI models answered the same question for a life-science researcher. Compare them.
+Use these headings, and keep each part short:
+## Where they agree
+## Where they disagree
+For each disagreement, say which answer is better supported and why, or that it can't be settled without checking.
+## Claims to verify
+Specific facts, numbers or citations that any answer states and that should be checked before use. Quote them.
+## Best combined answer
+A short answer that keeps what is right in each. Do not add new claims of your own without marking them.
+Refer to the answers by model name. Do not comment on style.`
+
+module.exports = {
+  listModels, resolveModelId, ollamaModels, pullModel, deleteModel, listSkills, skillText,
+  runOllama, runClaude, runCli, transcriptOf, CHECK_RULES, COMPARE_RULES, claudePath, researchToolRules, listConnectors, IMAGE_EXT,
+}

@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-accent="teal" data-size="normal">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: file:; connect-src 'none'">
+  <title>Quorum</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="titlebar">
+    <button class="icon-btn no-drag" id="toggleSidebar" title="Toggle sidebar (Ctrl+B)"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg></button>
+    <span class="brand"><span class="brand-mark"></span>Quorum</span>
+  </div>
+
+  <div class="app">
+    <aside class="sidebar" id="sidebar">
+      <button class="new-chat" id="newChat"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New chat<kbd>Ctrl N</kbd></button>
+      <div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="search" placeholder="Search chats (Ctrl K)" spellcheck="false"></div>
+      <nav class="chat-list" id="chatList"></nav>
+      <div class="sidebar-foot">
+        <div class="status" id="status" title="Which model services are available"></div>
+        <button class="icon-btn" id="openSettings" title="Settings (Ctrl ,)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+      </div>
+    </aside>
+
+    <main class="main" id="main">
+      <header class="chat-header">
+        <div class="title-wrap">
+          <span class="project-badge hidden" id="projectBadge"></span>
+          <div class="chat-title" id="chatTitle" title="Double-click to rename"></div>
+        </div>
+        <div class="header-actions">
+          <button class="chip" id="folderChip" title="Folder Claude works in for this chat"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span id="folderName"></span></button>
+          <button class="chip" id="permChip" title="What Claude may do in this chat"><svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/></svg><span id="permName"></span></button>
+          <span class="chip quiet hidden" id="costChip" title="Estimated Claude cost of this chat"></span>
+          <button class="icon-btn" id="exportBtn" title="Export this chat"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 21h14"/></svg></button>
+          <button class="icon-btn" id="chatSettingsBtn" title="Chat settings"><svg viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg></button>
+        </div>
+      </header>
+
+      <section class="messages" id="messages"></section>
+
+      <div class="composer-wrap">
+        <div class="composer" id="composer">
+          <div class="attachments" id="attachments"></div>
+          <div class="skill-tag hidden" id="skillTag"></div>
+          <textarea id="input" rows="1" placeholder="Message Quorum..." spellcheck="true"></textarea>
+          <div class="composer-bar">
+            <button class="icon-btn" id="attach" title="Attach files or images"><svg viewBox="0 0 24 24"><path d="m21 11-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l8-8"/></svg></button>
+            <button class="icon-btn" id="slashBtn" title="Skills and saved prompts (type /)"><svg viewBox="0 0 24 24"><path d="M15 4 9 20"/></svg></button>
+            <button class="model-pill" id="modelPill"><span class="dot" id="modelDot"></span><span id="modelLabel"></span><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
+            <button class="quorum-toggle" id="quorumToggle" title="Ask the quorum: send to several models and compare (Ctrl Q)"><span class="venn"><i></i><i></i><i></i></span><span id="quorumLabel">Quorum</span></button>
+            <span class="spacer"></span>
+            <span class="hint" id="composerHint"></span>
+            <button class="send" id="send" title="Send"><svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
+          </div>
+        </div>
+        <div class="foot-note" id="footNote"></div>
+      </div>
+      <div class="drop-overlay" id="dropOverlay"><div>Drop files or images to attach</div></div>
+    </main>
+  </div>
+
+  <div class="popover" id="modelMenu" role="menu"></div>
+  <div class="popover" id="quorumMenu" role="menu"></div>
+  <div class="popover wide" id="slashMenu" role="menu"></div>
+  <div class="popover small" id="chatMenu" role="menu"></div>
+
+  <!-- chat settings -->
+  <div class="modal-back" id="chatSettingsBack">
+    <div class="modal" role="dialog" aria-labelledby="chatSettingsTitle">
+      <h2 id="chatSettingsTitle">Chat settings</h2>
+      <label class="field"><span>Title</span><input id="csTitle"></label>
+      <label class="field"><span>Project</span><select id="csProject"></select></label>
+      <label class="field"><span>Folder Claude works in</span>
+        <div class="row"><input id="csCwd" readonly placeholder="Same as the project or the default"><button class="btn" id="csPickCwd">Choose...</button><button class="btn" id="csClearCwd" title="Use the project's or default folder">Reset</button></div></label>
+      <label class="field"><span>What Claude may do in this chat</span><select id="csPermission"></select></label>
+      <label class="field"><span>Instructions for this chat</span><textarea id="csInstructions" rows="4" placeholder="For example: This is the chapter 2 draft. Follow the journal's style guide. Keep numbers exactly as in the tables."></textarea></label>
+      <p class="muted small-print" id="csEffective"></p>
+      <div class="modal-actions"><button class="btn" id="csCancel">Cancel</button><button class="btn primary" id="csSave">Save</button></div>
+    </div>
+  </div>
+
+  <!-- project -->
+  <div class="modal-back" id="projectBack">
+    <div class="modal" role="dialog" aria-labelledby="projectTitle">
+      <h2 id="projectTitle">Project</h2>
+      <label class="field"><span>Name</span><input id="pjName" placeholder="For example: Thesis chapter 2"></label>
+      <label class="field"><span>Folder Claude works in</span>
+        <div class="row"><input id="pjCwd" readonly placeholder="Use the default folder"><button class="btn" id="pjPickCwd">Choose...</button></div></label>
+      <label class="field"><span>Model for new chats</span><select id="pjModel"></select></label>
+      <label class="field"><span>What Claude may do</span><select id="pjPermission"></select></label>
+      <label class="field"><span>Instructions every chat in this project gets</span><textarea id="pjInstructions" rows="5" placeholder="Background, target journal, terms to use, what to avoid..."></textarea></label>
+      <div class="modal-actions"><button class="btn danger hidden" id="pjDelete">Delete project</button><span class="spacer"></span><button class="btn" id="pjCancel">Cancel</button><button class="btn primary" id="pjSave">Save</button></div>
+    </div>
+  </div>
+
+  <!-- settings -->
+  <div class="modal-back" id="settingsBack">
+    <div class="modal settings" role="dialog" aria-labelledby="settingsTitle">
+      <nav class="tabs" id="settingsTabs">
+        <h2 id="settingsTitle">Settings</h2>
+        <input id="settingsSearch" class="settings-search" placeholder="Search settings..." autocomplete="off">
+        <button data-tab="general" class="on">General</button>
+        <button data-tab="personal">Personalize</button>
+        <button data-tab="models">Local models</button>
+        <button data-tab="permissions">Permissions</button>
+        <button data-tab="connectors">Connectors</button>
+        <button data-tab="quorum">Quorum and checks</button>
+        <button data-tab="prompts">Prompts and start screen</button>
+        <button data-tab="usage">Usage</button>
+      </nav>
+      <div class="tab-body">
+        <p id="settingsNoHits" class="muted small-print hidden">No settings match. Try another word, like "folder", "python" or "PubMed".</p>
+        <section data-pane="general" class="on">
+          <label class="field"><span>Default model for new chats</span><select id="setModel"></select></label>
+          <label class="field"><span>Default folder Claude works in</span>
+            <div class="row"><input id="setCwd" readonly><button class="btn" id="pickCwd">Choose...</button></div></label>
+          <label class="field"><span>What Claude may do without asking (chats and projects can override this)</span><select id="setPermission"></select></label>
+          <label class="field"><span>Send messages with</span><select id="setSendKey"><option value="enter">Enter (Shift+Enter for a new line)</option><option value="ctrl">Ctrl+Enter (Enter for a new line)</option></select></label>
+          <div class="grid2">
+            <label class="field"><span>Appearance</span><select id="setTheme"><option value="dark">Dark</option><option value="light">Light</option><option value="system">Match Windows</option></select></label>
+            <label class="field"><span>Text size</span><select id="setSize"><option value="small">Small</option><option value="normal">Normal</option><option value="large">Large</option></select></label>
+          </div>
+          <div class="field"><span>Accent color</span><div class="swatches" id="setAccent"></div></div>
+          <p class="muted small-print">Edit or add permission levels under Permissions, and choose which connectors Claude may use under Connectors.</p>
+        </section>
+        <section data-pane="personal">
+          <label class="field"><span>What should models call you?</span><input id="setName" placeholder="Used in the greeting"></label>
+          <label class="field"><span>About you (every model gets this)</span><textarea id="setAbout" rows="4" placeholder="For example: Graduate student in cell biology. I work on protein trafficking and mostly write in Python."></textarea></label>
+          <label class="field"><span>How models should respond</span><textarea id="setStyle" rows="4" placeholder="For example: Short answers. Plain words. Keep numbers exactly as given and say when you are unsure."></textarea></label>
+          <p class="muted small-print">Claude already follows your CLAUDE.md and skills; this is added on top. Gemini and ChatGPT get it at the top of each message, and local models get it as their instructions. Don't put anything here you wouldn't send to Google or OpenAI.</p>
+        </section>
+        <section data-pane="models">
+          <div class="row"><input id="pullName" placeholder="Model to download, e.g. llama3.3:70b or mistral-small3.2"><button class="btn primary" id="pullBtn">Download</button></div>
+          <p class="muted small-print">Names come from ollama.com/library. Only download models from publishers you trust; they run fully offline once installed.</p>
+          <div id="pullStatus"></div>
+          <div class="model-list" id="localList"></div>
+        </section>
+        <section data-pane="permissions">
+          <p class="muted small-print">What Claude may do without asking. Every level can read, search and edit files in the chat's folder and use skills, the web and your allowed connectors. Add the commands a level may run, such as node, python, Rscript or git. Commands not listed stay blocked.</p>
+          <div id="levelList" class="model-list"></div>
+          <div class="row add-row"><button class="btn" id="addLevel">+ Add your own level</button><button class="btn quiet-btn" id="resetLevels">Reset to the defaults</button></div>
+        </section>
+        <section data-pane="connectors">
+          <p class="muted small-print">Connectors are the tools Claude Code has (PubMed, Zotero, Gmail, Drive and so on). Pick the ones Claude may use from Quorum. Anything not ticked is blocked here, though it still works in Claude itself.</p>
+          <div class="field"><span>Which connectors</span><select id="connMode"><option value="auto">Automatic: research and literature tools only</option><option value="custom">Only the ones I tick below</option></select></div>
+          <div class="row"><input id="connSearch" placeholder="Search connectors..."><button class="btn" id="connRefresh">Refresh list</button></div>
+          <div id="connList" class="checks conn-list"></div>
+          <p class="muted small-print">To add a new connector, connect it in Claude (claude.ai or Claude Code), then press Refresh list.</p>
+        </section>
+        <section data-pane="quorum">
+          <p class="muted small-print">Ask the quorum sends one message to several models at once and shows the answers side by side. Turn it on with the Venn button next to the model picker.</p>
+          <div class="field"><span>Models in the quorum by default</span><div class="checks" id="setQuorumModels"></div></div>
+          <label class="check-row"><input type="checkbox" id="setAutoCompare"> Compare the answers automatically when the quorum finishes</label>
+          <label class="field"><span>Model that compares answers and runs Check</span><select id="setJudge"></select></label>
+          <p class="muted small-print">A local model keeps this free and on your computer; Claude is usually more careful.</p>
+          <label class="field"><span>Comparison instructions</span><textarea id="setCompareRules" rows="9"></textarea></label>
+          <div class="row add-row"><button class="btn quiet-btn" id="resetCompare">Reset to the default</button></div>
+          <label class="field"><span>Check instructions</span><textarea id="setCheckRules" rows="7"></textarea></label>
+          <div class="row add-row"><button class="btn quiet-btn" id="resetCheck">Reset to the default</button></div>
+        </section>
+        <section data-pane="prompts">
+          <h4>Start screen cards</h4>
+          <p class="muted small-print">The cards on a new chat. Click one to fill in the message and pick its model.</p>
+          <div id="starterList"></div>
+          <div class="row add-row"><button class="btn" id="addStarter">+ Add a card</button><button class="btn quiet-btn" id="resetStarters">Reset to the defaults</button></div>
+          <h4>Saved prompts</h4>
+          <p class="muted small-print">Saved prompts show up when you type / in the message box, next to your skills.</p>
+          <div id="promptList"></div>
+          <div class="prompt-edit">
+            <input id="prTitle" placeholder="Name, e.g. Figure legend">
+            <textarea id="prText" rows="3" placeholder="The prompt text"></textarea>
+            <div class="row"><select id="prModel"></select><label class="check-row"><input type="checkbox" id="prStarter"> Also show on the start screen</label><button class="btn primary" id="prAdd">Save prompt</button></div>
+          </div>
+        </section>
+        <section data-pane="usage">
+          <div id="usageBox"></div>
+          <p class="muted small-print">Estimated from what Claude Code reports for each answer. Local models are free; Gemini and ChatGPT use your own accounts and aren't counted here.</p>
+        </section>
+      </div>
+      <button class="icon-btn modal-close" id="closeSettings" title="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+  </div>
+
+  <div class="lightbox" id="lightbox"><img id="lightboxImg" alt=""></div>
+  <div class="toast" id="toast"></div>
+
+  <script src="vendor/marked.umd.js"></script>
+  <script src="vendor/purify.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
