@@ -24,6 +24,11 @@ function toolDefs({ edit, commands, web }) {
   if (web) defs.push(
     fn('web_search', 'Search the web. Returns titles, links and snippets. Use plain search terms only, never private data.', { query: { type: 'string' } }, ['query']),
     fn('fetch_url', 'Read a web page (http or https) as text.', { url: { type: 'string' } }, ['url']),
+    fn('github', 'Read from GitHub (repositories, files, issues, pull requests, releases, code search), including the user\'s private repositories. Give the GitHub REST API path, for example "/repos/OWNER/REPO", "/repos/OWNER/REPO/contents/PATH", "/repos/OWNER/REPO/readme", "/repos/OWNER/REPO/issues", "/users/NAME/repos", "/user/repos", "/search/repositories?q=TERMS". Read-only.', { path: { type: 'string' } }, ['path']),
+    fn('zenodo_search', 'Search Zenodo for datasets, software and papers. Returns titles, DOIs, record ids and file links.', { query: { type: 'string' } }, ['query']),
+    fn('git_clone', 'Copy a git repository (GitHub, GitLab, Bitbucket, Codeberg or any git URL) into a new folder inside the working folder, then work with its files.', { url: { type: 'string' }, folder: { type: 'string', description: 'New folder, relative to the working folder. Default: the repository name' }, full_history: { type: 'boolean', description: 'Default false (latest version only)' } }, ['url']),
+    fn('git_pull', 'Bring a cloned repository in the working folder up to date.', { path: { type: 'string', description: 'The repository folder' } }, ['path']),
+    fn('download_file', 'Download a file from the web (for example a Zenodo, GitHub release, OSF or figshare file) into the working folder. Up to 2 GB.', { url: { type: 'string' }, path: { ...p, description: 'Where to save it, relative to the working folder' } }, ['url', 'path']),
   )
   if (commands) defs.push(fn('run_command', `Run a command in the working folder and get its output. ${commands === 'all' ? 'Any command is allowed.' : `Only these programs are allowed: ${commands.join(', ')}. One command at a time; no pipes, redirects or chaining.`}`, { command: { type: 'string' } }, ['command']))
   return defs
@@ -52,7 +57,87 @@ function makeTools({ root, extraRoots = [], level, readDoc, onFile, signal, web 
     if (!r.ok) throw new Error(`${url} answered ${r.status}`)
     return { type: r.headers.get('content-type') || '', body: await r.text() }
   }
+  // GitHub: the token from the GitHub CLI's sign-in, if any, sent only to api.github.com.
+  let ghToken
+  const githubToken = () => ghToken ??= new Promise(res => {
+    try {
+      const c = spawn('gh', ['auth', 'token'], { windowsHide: true }); let out = ''
+      c.stdout.on('data', d => (out += d)); c.on('error', () => res('')); c.on('close', code => res(code === 0 ? out.trim() : ''))
+    } catch { res('') }
+  })
+  const git = (args, cwd) => new Promise((res, rej) => {
+    const c = spawn('git', args, { cwd, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }); let out = ''
+    const t = setTimeout(() => { try { spawn('taskkill', ['/pid', String(c.pid), '/t', '/f'], { windowsHide: true }) } catch {} }, 10 * 60_000)
+    signal?.addEventListener('abort', () => { try { spawn('taskkill', ['/pid', String(c.pid), '/t', '/f'], { windowsHide: true }) } catch {} }, { once: true })
+    c.stdout.on('data', d => (out += d)); c.stderr.on('data', d => (out += d))
+    c.on('error', e => { clearTimeout(t); rej(e) })
+    c.on('close', code => { clearTimeout(t); code === 0 ? res(out.trim()) : rej(new Error(`git ${args[0]} failed: ${out.trim().slice(-800)}`)) })
+  })
+  const slim = (v, depth = 0) => {
+    // GitHub answers are long; drop the URL fields and nested owner records the model doesn't need.
+    if (Array.isArray(v)) return v.slice(0, 50).map(x => slim(x, depth + 1))
+    if (v && typeof v === 'object') {
+      const o = {}
+      for (const [k, x] of Object.entries(v)) {
+        if (/_url$|^node_id$|^gravatar_id$|^permissions$|^_links$|^reactions$|^performed_via_github_app$/.test(k) && k !== 'html_url' && k !== 'download_url' && k !== 'clone_url') continue
+        if ((k === 'owner' || k === 'user') && x && typeof x === 'object') { o[k] = x.login; continue }
+        o[k] = depth > 4 ? '…' : slim(x, depth + 1)
+      }
+      return o
+    }
+    return v
+  }
   const run = {
+    async github({ path: p }) {
+      p = String(p || '').trim().replace(/^https?:\/\/api\.github\.com/i, '')
+      if (!p.startsWith('/')) p = '/' + p
+      const token = await githubToken()
+      const r = await fetch('https://api.github.com' + p, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Quorum', 'X-GitHub-Api-Version': '2022-11-28', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, signal: AbortSignal.any([AbortSignal.timeout(20_000), ...(signal ? [signal] : [])]) })
+      const body = await r.text()
+      if (!r.ok) throw new Error(`GitHub answered ${r.status}: ${body.slice(0, 300)}${!token && r.status === 404 ? ' (not signed in to GitHub, so private repositories are hidden; run "gh auth login" once)' : ''}`)
+      let data; try { data = JSON.parse(body) } catch { return body.slice(0, MAX_READ) }
+      if (data && data.type === 'file' && data.encoding === 'base64') return `${data.path} (${data.size} bytes)\n\n${Buffer.from(data.content, 'base64').toString('utf8').slice(0, MAX_READ)}`
+      if (Array.isArray(data) && data[0]?.type && data[0]?.path) return data.map(f => `${f.type === 'dir' ? 'folder' : 'file'}  ${f.path}${f.size ? `  (${f.size} bytes)` : ''}`).join('\n')
+      const text = JSON.stringify(slim(data), null, 1)
+      return text.slice(0, MAX_READ) + (text.length > MAX_READ ? '\n(cut off here)' : '')
+    },
+    async zenodo_search({ query }) {
+      const { body } = await get(`https://zenodo.org/api/records?size=8&q=${encodeURIComponent(String(query || '').slice(0, 300))}`)
+      const hits = JSON.parse(body).hits?.hits || []
+      if (!hits.length) return 'No Zenodo records found.'
+      return hits.map(h => [`${h.metadata?.title} (${h.metadata?.publication_date || ''}, ${h.metadata?.resource_type?.title || ''})`, `DOI ${h.doi || h.metadata?.doi || ''} · record ${h.id} · ${h.links?.self_html || ''}`,
+        ...(h.files || []).slice(0, 10).map(f => `  file ${f.key} (${Math.round((f.size || 0) / 1024)} KB): ${f.links?.self || ''}`)].join('\n')).join('\n\n')
+    },
+    async git_clone({ url, folder, full_history = false }) {
+      if (!/^(https?:\/\/|git@)[^\s]+$/i.test(url || '')) throw new Error('Give an https:// or git@ repository address.')
+      const name = folder || String(url).replace(/\.git$/, '').split(/[\/:]/).filter(Boolean).pop()
+      const dest = inside(name)
+      if (fs.existsSync(dest)) throw new Error(`${show(dest)} already exists. Use git_pull to update it, or pick another folder.`)
+      await git(['clone', ...(full_history ? [] : ['--depth', '1']), '--', url, dest], root)
+      onFile?.(dest)
+      return `Cloned into ${show(dest)}. Use list_files and read_file on it.`
+    },
+    async git_pull({ path: rel }) {
+      const dir = inside(rel)
+      if (!fs.existsSync(path.join(dir, '.git'))) throw new Error(`${show(dir)} isn't a git repository.`)
+      return (await git(['pull', '--ff-only'], dir)) || 'Up to date.'
+    },
+    async download_file({ url, path: rel }) {
+      if (!/^https?:\/\//i.test(url || '')) throw new Error('Only http and https addresses can be downloaded.')
+      const dest = inside(rel)
+      const r = await fetch(url, { headers: { 'User-Agent': 'Quorum' }, redirect: 'follow', signal: AbortSignal.any([AbortSignal.timeout(30 * 60_000), ...(signal ? [signal] : [])]) })
+      if (!r.ok) throw new Error(`${url} answered ${r.status}`)
+      const size = Number(r.headers.get('content-length') || 0)
+      if (size > 2 * 1024 ** 3) throw new Error(`The file is ${Math.round(size / 1024 ** 2)} MB, over the 2 GB limit.`)
+      fs.mkdirSync(path.dirname(dest), { recursive: true })
+      const out = fs.createWriteStream(dest); let got = 0
+      try {
+        for await (const chunk of r.body) { got += chunk.length; if (got > 2 * 1024 ** 3) throw new Error('Over the 2 GB limit; stopped.'); if (!out.write(chunk)) await new Promise(res => out.once('drain', res)) }
+      } catch (e) { out.destroy(); fs.rmSync(dest, { force: true }); throw e }
+      await new Promise(res => out.end(res))
+      onFile?.(dest)
+      return `Saved ${show(dest)} (${Math.round(got / 1024)} KB).`
+    },
     async web_search({ query }) {
       const { body } = await get(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(String(query || '').slice(0, 300))}`)
       const out = []
@@ -146,7 +231,8 @@ function makeTools({ root, extraRoots = [], level, readDoc, onFile, signal, web 
   }
   const describe = (name, a) => ({
     list_files: `Listed ${a.path || '.'}`, read_file: `Read ${a.path}`, search_files: `Searched for "${a.pattern}"`,
-    web_search: `Searched the web for "${a.query}"`, fetch_url: `Read ${a.url}`,
+    web_search: `Searched the web for "${a.query}"`, fetch_url: `Read ${a.url}`, github: `Read GitHub ${a.path}`,
+    zenodo_search: `Searched Zenodo for "${a.query}"`, git_clone: `Cloned ${a.url}`, git_pull: `Pulled ${a.path}`, download_file: `Downloaded ${a.url}`,
     write_file: `Wrote ${a.path}`, edit_file: `Edited ${a.path}`, run_command: `Ran ${String(a.command).slice(0, 80)}`,
   }[name] || name)
   return {

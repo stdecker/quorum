@@ -268,9 +268,9 @@ function typedDirsFor(chat, upto) {
 // A short account of the last exchange, for the router and the check.
 function recentContext(chat, upto) {
   const before = chat.messages.slice(0, upto - 1).filter(m => m.role === 'user' || m.role === 'assistant').slice(-2)
-  return before.map(m => m.role === 'user' ? `User: ${m.text.slice(0, 600)}` : `Answer (${modelInfo(m.modelId).label}${m.activity?.some(a => /^(Read|Listed|Searched|Ran|Wrote|Edited) /.test(a)) ? ', worked with files' : ''}): ${(m.text || '').slice(0, 500)}`).join('\n')
+  return before.map(m => m.role === 'user' ? `User: ${m.text.slice(0, 600)}` : `Answer (${modelInfo(m.modelId).label}${m.activity?.some(a => /^(Read|Listed|Searched|Ran|Wrote|Edited|Cloned|Pulled|Downloaded) /.test(a)) ? ', worked with files' : ''}): ${(m.text || '').slice(0, 500)}`).join('\n')
 }
-const workedWithFiles = m => !!m && (m.activity?.some(a => /^(Read|Listed|Searched|Ran|Wrote|Edited) /.test(a)) || /work with files|files in the chat/.test(m.auto?.why || ''))
+const workedWithFiles = m => !!m && (m.activity?.some(a => /^(Read|Listed|Searched|Ran|Wrote|Edited|Cloned|Pulled|Downloaded) /.test(a)) || /work with files|files in the chat/.test(m.auto?.why || ''))
 
 const webOK = () => getSettings().fileAccess.web !== false
 
@@ -307,7 +307,7 @@ async function runSlot(chat, slot, info, upto, signal, { useSession }) {
     const isProject = d => ['.git', 'package.json', 'pyproject.toml'].some(f => fs.existsSync(path.join(d, f)))
     const projects = extra.filter(isProject)
     const pointed = extra.length ? ` The user also pointed you to ${extra.join(', ')} (use full paths there).${projects.length ? ` ${projects.join(', ')} ${projects.length > 1 ? 'are project folders' : 'is a project folder'} with the source code: to understand or change a program, start there (README, package.json or pyproject.toml, then the source files), not in its build or dist output, which holds packaged files you can't read.` : ''}` : ''
-    const folderNote = tools && `You can work with files in the folder ${eff.cwd} using your tools.${pointed} Your tools list, read, search and edit files${canRun ? ' and run allowed commands' : ''}${webOK() ? ', search the web and read web pages' : ''}. When you use the web, put only search terms in queries, never the user's private data or file contents. When the request is about a program, project or files there, look at them with the tools before answering instead of guessing. Paths are relative to that folder.${canRun ? '' : ' You cannot run commands or scripts at this chat\'s permission level; if a step needs one, say so in your answer instead of trying.'}`
+    const folderNote = tools && `You can work with files in the folder ${eff.cwd} using your tools.${pointed} Your tools list, read, search and edit files${canRun ? ' and run allowed commands' : ''}${webOK() ? ', search the web, read web pages, read GitHub (including the user\'s private repositories), search Zenodo, clone and pull git repositories, and download files' : ''}. When you use the web, put only search terms in queries, never the user's private data or file contents. When the request is about a program, project or files there, look at them with the tools before answering instead of guessing. Paths are relative to that folder.${canRun ? '' : ' You cannot run commands or scripts at this chat\'s permission level; if a step needs one, say so in your answer instead of trying.'}`
     const system = [eff.instructions, folderNote, ...skills.map(B.skillText)].filter(Boolean).join('\n\n')
     return B.runOllama({ model: info.model, turns: historyTurns(chat, upto, { vision: info.vision }), system, ctx: info.ctx, think: info.think, tools, onText, onActivity, signal })
   }
