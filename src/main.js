@@ -41,7 +41,7 @@ const DEFAULT_SETTINGS = {
   autoRouter: 'ollama:gemma4-26b-32k', autoCodeModel: 'ollama:devstral-small-2:24b', autoCheck: true,
   autoCloud: 'chat', // always | chat (ask once per chat) | ask (every time) | never
   // Let other models use the chat's folder, under the chat's permission level (Claude always can).
-  fileAccess: { local: true, cloud: false },
+  fileAccess: { local: true, cloud: false, web: true },
   autoMinutes: 3, // move on when a model hasn't finished in this time (0 = no limit; the last model on the list has none)
   defaultCwd: path.join(os.homedir(), 'Documents'),
   permission: 'safe',
@@ -272,6 +272,8 @@ function recentContext(chat, upto) {
 }
 const workedWithFiles = m => !!m && (m.activity?.some(a => /^(Read|Listed|Searched|Ran|Wrote|Edited) /.test(a)) || /work with files|files in the chat/.test(m.auto?.why || ''))
 
+const webOK = () => getSettings().fileAccess.web !== false
+
 // Whether a model works in the chat's folder (Claude always does).
 function usesFolder(info, eff = null) {
   const fa = getSettings().fileAccess
@@ -300,12 +302,12 @@ async function runSlot(chat, slot, info, upto, signal, { useSession }) {
     if (big) throw new Error(`${big.name} is ${big.chars.toLocaleString()} characters, too long for ${info.label}. Use a Claude model for long files.`)
     const skills = [...new Set([...(info.skills || []), ...(question.skill ? [question.skill] : [])])]
     const extra = typedDirsFor(chat, upto)
-    const tools = usesFolder(info, eff) ? T.makeTools({ root: eff.cwd, extraRoots: extra, level: levelOf(eff.permission), readDoc: extractText, onFile, signal }) : null
+    const tools = usesFolder(info, eff) ? T.makeTools({ root: eff.cwd, extraRoots: extra, level: levelOf(eff.permission), readDoc: extractText, onFile, signal, web: webOK() }) : null
     const canRun = tools?.defs.some(d => d.function.name === 'run_command')
     const isProject = d => ['.git', 'package.json', 'pyproject.toml'].some(f => fs.existsSync(path.join(d, f)))
     const projects = extra.filter(isProject)
     const pointed = extra.length ? ` The user also pointed you to ${extra.join(', ')} (use full paths there).${projects.length ? ` ${projects.join(', ')} ${projects.length > 1 ? 'are project folders' : 'is a project folder'} with the source code: to understand or change a program, start there (README, package.json or pyproject.toml, then the source files), not in its build or dist output, which holds packaged files you can't read.` : ''}` : ''
-    const folderNote = tools && `You can work with files in the folder ${eff.cwd} using your tools.${pointed} Your tools list, read, search and edit files${canRun ? ' and run allowed commands' : ''}. When the request is about a program, project or files there, look at them with the tools before answering instead of guessing. Paths are relative to that folder.${canRun ? '' : ' You cannot run commands or scripts at this chat\'s permission level; if a step needs one, say so in your answer instead of trying.'}`
+    const folderNote = tools && `You can work with files in the folder ${eff.cwd} using your tools.${pointed} Your tools list, read, search and edit files${canRun ? ' and run allowed commands' : ''}${webOK() ? ', search the web and read web pages' : ''}. When you use the web, put only search terms in queries, never the user's private data or file contents. When the request is about a program, project or files there, look at them with the tools before answering instead of guessing. Paths are relative to that folder.${canRun ? '' : ' You cannot run commands or scripts at this chat\'s permission level; if a step needs one, say so in your answer instead of trying.'}`
     const system = [eff.instructions, folderNote, ...skills.map(B.skillText)].filter(Boolean).join('\n\n')
     return B.runOllama({ model: info.model, turns: historyTurns(chat, upto, { vision: info.vision }), system, ctx: info.ctx, think: info.think, tools, onText, onActivity, signal })
   }
@@ -608,7 +610,9 @@ async function routeFor(chat, question, signal, onStep) {
       const v = JSON.parse(r.text.trim().replace(/^```(?:json)?|```$/g, ''))
       if (A.MIN[v.level]) level = v.level
       code = !!v.code
-      if (v.tools) { need.tools = true; why.unshift(v.why ? `${v.why}; needs to work with files` : 'needs to work with files') }
+      if (v.edits) need.edits = true
+      if (v.web) need.web = true
+      if (v.tools || v.edits || v.web) { need.tools = true; why.unshift(v.why ? `${v.why}; needs to work with files` : 'needs to work with files') }
       else if (v.why) why.unshift(`${v.why} (${level})`)
     } catch (e) { if (signal.aborted) throw e; why.push('the router model didn\'t answer, so starting at a strong local model') }
   }
@@ -618,8 +622,14 @@ async function routeFor(chat, question, signal, onStep) {
     const at = ids.findIndex(id => A.strength(modelInfo(id)) >= 2)
     ids.splice(at < 0 ? ids.length : at, 0, codeId)
   }
+  // Edits: ChatGPT only reads at levels without commands, so it can't make changes there.
+  const lvl = levelOf(effective(chat).permission)
+  const canEdit = m => !(m.kind === 'codex' && !lvl.full && !lvl.commands?.length)
+  const baseOK = need.toolOK
+  need.toolOK = m => baseOK(m) && (!need.edits || canEdit(m)) && (!need.web || m.kind !== 'ollama' || webOK())
   let list = ids.map(modelInfo).filter(m => A.eligible(m, need))
   if (need.tools && !list.length) list = [modelInfo('claude-sonnet')]
+  if (need.edits) why.push('it asks for changes to files')
   // File work needs at least a strong local model.
   let start = list.findIndex(m => A.strength(m) >= Math.max(A.MIN[level], need.tools ? 2 : 1))
   if (code && start >= 0 && list[start].id !== codeId) { const c = list.findIndex(m => m.id === codeId); if (c >= 0 && A.strength(list[c]) >= A.MIN[level] - 0) start = Math.min(start, c) }
@@ -650,12 +660,14 @@ function givenTo(chat, info, question) {
   const skills = info.kind === 'ollama' ? [...new Set([...(info.skills || []), ...(question.skill ? [question.skill] : [])])] : (question.skill ? [question.skill] : [])
   return [effective(chat).instructions, ...skills.map(n => `Skill "${n}":\n${B.skillText(n) || ''}`)].filter(Boolean).join('\n\n')
 }
-async function autoVerdict(chat, question, answerText, signal, answeredBy) {
+async function autoVerdict(chat, question, answerText, signal, answeredBy, activity) {
   const id = autoRouterId()
   if (!id) return { adequate: true }
   const info = modelInfo(id)
   const qi = chat.messages.indexOf(question)
-  const prompt = A.checkPrompt(userContent(question, { inlineFiles: true }), answerText, givenTo(chat, answeredBy, question), { context: recentContext(chat, qi + 1), folders: usesFolder(answeredBy, effective(chat)) })
+  const toolLog = answeredBy.kind === 'ollama' ? (activity || []).filter(a => !/^Checking /.test(a)).join('; ') : null
+  if (A.unfoundedClaim(answerText, toolLog ?? null)) return { adequate: false, problem: 'It says it inspected or read things, but it used no tools, so it could not have.' }
+  const prompt = A.checkPrompt(userContent(question, { inlineFiles: true }), answerText, givenTo(chat, answeredBy, question), { context: recentContext(chat, qi + 1), folders: usesFolder(answeredBy, effective(chat)), toolLog })
   const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], ctx: 32768, format: A.CHECK_SCHEMA, onText: () => {}, signal })
   try { return JSON.parse(r.text.trim().replace(/^```(?:json)?|```$/g, '')) } catch { return { adequate: true } }
 }
@@ -695,7 +707,7 @@ async function autoAnswer(chat, reply, ac) {
       const last = i === route.list.length - 1
       if (!getSettings().autoCheck || last || info.kind === 'claude') break
       step(`Checking ${info.label}'s answer`)
-      const v = await autoVerdict(chat, question, reply.text, signal, info)
+      const v = await autoVerdict(chat, question, reply.text, signal, info, [...reply.activity])
       if (signal.aborted) break
       if (v.adequate !== false) { reply.auto.checked = true; break }
       reason = `${info.label}'s answer fell short: ${v.problem || 'the check failed it'}`

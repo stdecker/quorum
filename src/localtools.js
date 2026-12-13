@@ -9,7 +9,7 @@ const SKIP = new Set(['node_modules', '.git', '__pycache__', '.venv', 'venv', 'd
 const TEXTISH = /\.(txt|md|markdown|csv|tsv|json|ya?ml|xml|html?|css|js|mjs|cjs|ts|tsx|jsx|py|r|R|rmd|qmd|ipynb|tex|bib|sh|ps1|bat|ini|toml|cfg|log|sql|java|c|cpp|h|hpp|cs|go|rs|rb|php|m|jl|swift|kt)$/i
 const MAX_READ = 60_000
 
-function toolDefs({ edit, commands }) {
+function toolDefs({ edit, commands, web }) {
   const fn = (name, description, properties, required = []) => ({ type: 'function', function: { name, description, parameters: { type: 'object', properties, required } } })
   const p = { type: 'string', description: 'Path relative to the working folder' }
   const defs = [
@@ -21,12 +21,16 @@ function toolDefs({ edit, commands }) {
     fn('write_file', 'Create a file or replace its whole content.', { path: p, content: { type: 'string' } }, ['path', 'content']),
     fn('edit_file', 'Replace one exact piece of text in a file. old_text must appear exactly once.', { path: p, old_text: { type: 'string' }, new_text: { type: 'string' } }, ['path', 'old_text', 'new_text']),
   )
+  if (web) defs.push(
+    fn('web_search', 'Search the web. Returns titles, links and snippets. Use plain search terms only, never private data.', { query: { type: 'string' } }, ['query']),
+    fn('fetch_url', 'Read a web page (http or https) as text.', { url: { type: 'string' } }, ['url']),
+  )
   if (commands) defs.push(fn('run_command', `Run a command in the working folder and get its output. ${commands === 'all' ? 'Any command is allowed.' : `Only these programs are allowed: ${commands.join(', ')}. One command at a time; no pipes, redirects or chaining.`}`, { command: { type: 'string' } }, ['command']))
   return defs
 }
 
 // root: the chat's folder. level: { full, commands[] }. readDoc(file): text of PDF/Word/other docs.
-function makeTools({ root, extraRoots = [], level, readDoc, onFile, signal }) {
+function makeTools({ root, extraRoots = [], level, readDoc, onFile, signal, web = false }) {
   root = path.resolve(root)
   const roots = [root, ...extraRoots.map(r => path.resolve(r))]
   const commands = level?.full ? 'all' : (level?.commands?.length ? level.commands : null)
@@ -38,7 +42,33 @@ function makeTools({ root, extraRoots = [], level, readDoc, onFile, signal }) {
   }
   const show = abs => (within(root, abs) ? path.relative(root, abs) || '.' : abs)
 
+  const pageText = html => html
+    .replace(/<(script|style|noscript|svg|head)[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<\/(p|div|li|h[1-6]|tr|br|section|article)>/gi, '\n').replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n\n').trim()
+  const get = async url => {
+    const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Quorum', Accept: 'text/html,application/json,text/plain;q=0.9,*/*;q=0.5' }, signal: AbortSignal.any([AbortSignal.timeout(20_000), ...(signal ? [signal] : [])]), redirect: 'follow' })
+    if (!r.ok) throw new Error(`${url} answered ${r.status}`)
+    return { type: r.headers.get('content-type') || '', body: await r.text() }
+  }
   const run = {
+    async web_search({ query }) {
+      const { body } = await get(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(String(query || '').slice(0, 300))}`)
+      const out = []
+      for (const m of body.matchAll(/<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g)) {
+        let href = m[1]; const u = href.match(/[?&]uddg=([^&]+)/); if (u) href = decodeURIComponent(u[1])
+        out.push(`${pageText(m[2])}\n${href}\n${pageText(m[3])}`)
+        if (out.length >= 8) break
+      }
+      return out.length ? out.join('\n\n') : 'No results (the search service may have blocked the request). Try fetch_url on a known site instead.'
+    },
+    async fetch_url({ url }) {
+      if (!/^https?:\/\//i.test(url || '')) throw new Error('Only http and https addresses can be read.')
+      const { type, body } = await get(url)
+      const text = /html/i.test(type) ? pageText(body) : body
+      return text.slice(0, MAX_READ) + (text.length > MAX_READ ? '\n(page cut off here)' : '')
+    },
     list_files({ path: rel = '.', depth = 2 }) {
       const base = inside(rel), out = []
       const walk = (dir, d) => {
@@ -116,10 +146,11 @@ function makeTools({ root, extraRoots = [], level, readDoc, onFile, signal }) {
   }
   const describe = (name, a) => ({
     list_files: `Listed ${a.path || '.'}`, read_file: `Read ${a.path}`, search_files: `Searched for "${a.pattern}"`,
+    web_search: `Searched the web for "${a.query}"`, fetch_url: `Read ${a.url}`,
     write_file: `Wrote ${a.path}`, edit_file: `Edited ${a.path}`, run_command: `Ran ${String(a.command).slice(0, 80)}`,
   }[name] || name)
   return {
-    defs: toolDefs({ edit: true, commands }),
+    defs: toolDefs({ edit: true, commands, web }),
     describe,
     async call(name, args) {
       if (!run[name]) return `Unknown tool ${name}.`

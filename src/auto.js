@@ -35,10 +35,10 @@ function eligible(info, need) {
 }
 
 const ROUTE_SCHEMA = {
-  type: 'object', required: ['level', 'tools', 'code', 'why'],
+  type: 'object', required: ['level', 'tools', 'edits', 'web', 'code', 'why'],
   properties: {
     level: { type: 'string', enum: ['simple', 'moderate', 'hard'] },
-    tools: { type: 'boolean' }, code: { type: 'boolean' }, why: { type: 'string' },
+    tools: { type: 'boolean' }, edits: { type: 'boolean' }, web: { type: 'boolean' }, code: { type: 'boolean' }, why: { type: 'string' },
   },
 }
 // Folders the user pointed at by typing a full path (C:\...). A file's folder counts, and so does
@@ -68,8 +68,10 @@ function routePrompt(question, files, earlier, context = '') {
 level:
 - "simple": rewording, short summaries, quick factual or definitional questions, formatting, short emails.
 - "moderate": analysis or statistics code, summarizing a paper with its numbers, structured drafting, explaining methods, short reviews.
-- "hard": long multi-step reasoning, reviewing a whole manuscript or grant, subtle statistics or study design, anything where a wrong answer is costly.
+- "hard": long multi-step reasoning, reviewing a whole manuscript or grant, subtle statistics or study design, building or changing features in a program's code, anything where a wrong answer is costly.
 tools: true if doing it needs to create, edit or save files on the computer, run code or scripts, open files that are not attached below, or search the web or literature databases (PubMed, Zotero, bioRxiv). A request about "this program", "my project", "the code", "my folder" or "my files" with nothing attached needs tools, because the model has to open those files itself. Reading the attached files does not need tools.
+edits: true if the user wants files or code on the computer created or changed (including "implement it", "add it to the program", "make these changes"), not just described.
+web: true if it needs current information from the internet or a web page or online account (for example GitHub).
 code: true if the main output is code.
 why: one short phrase, such as "short rewrite, no tools needed".
 
@@ -86,7 +88,7 @@ function pointsAtLocalFiles(question) {
   const docs = (question.files || []).filter(f => !f.image)
   return !docs.length && question.text.length < 2000 && !/```/.test(question.text) && LOCAL_REF.test(question.text)
 }
-function checkPrompt(questionText, answer, given = '', { context = '', folders = false } = {}) {
+function checkPrompt(questionText, answer, given = '', { context = '', folders = false, toolLog = null } = {}) {
   return `You decide whether an AI answer is good enough to give the user, or whether a stronger model should try instead.
 ${given ? `\nThe answering model was given these instructions by the user. Following them, or mentioning them, is correct and not made up:\n${given.slice(0, 6000)}\n` : ''}
 Fail it only for a real problem:
@@ -94,18 +96,31 @@ Fail it only for a real problem:
 - it is cut off, empty, or refuses or says it can't${folders ? `
 - it says it can't see, open or access files, folders, programs or code, or asks the user to upload or paste them: this model can open files on the user's computer with its tools, so such an answer means it didn't try` : ''}
 - it says it can't do something (edit files, write code, make the changes) that the user asked it to do
-- it says it will look at, explore or do something but ends without the result
+- it says it will look at, explore or do something but ends without the result${toolLog != null ? `
+- it claims it read, inspected, searched or browsed something that its tool log below doesn't show (tool log: ${toolLog || 'no tools used'})` : ''}
 - it has clear factual, math, code or statistics errors
 - it states numbers or facts about the attached material that the material doesn't contain
 Style, tone and length are not reasons to fail it. When unsure, pass it.
 
 Reply with JSON: "adequate" (true or false) and "problem" (one sentence naming what's wrong; empty when adequate).
 
-${context ? `Earlier in the chat:\n${context}\n\n` : ''}Request (with any attached material):
+${toolLog != null ? `What the model did with its tools while answering (this really happened): ${toolLog || 'nothing'}.
+Changes it made with tools count as done, even if the answer only describes them. Today is ${new Date().toISOString().slice(0, 10)}, and your own knowledge is older than that. When the model looked something up on the web or in files, take the facts it reports as correct: never fail an answer because a looked-up fact (a version, date, price or recent event) disagrees with what you remember.
+
+` : ''}${context ? `Earlier in the chat:\n${context}\n\n` : ''}Request (with any attached material):
 ${questionText.slice(0, 24000)}
 
 Answer:
 ${answer.slice(0, 16000)}`
 }
 
-module.exports = { typedDirs, FOLLOW_ON, pointsAtLocalFiles, strength, MIN, needsOf, eligible, ROUTE_SCHEMA, routePrompt, CHECK_SCHEMA, checkPrompt }
+// An answer that says it looked at files, code or the web when the model used no tools at all.
+const CLAIMED_LOOK = /\b(based on (my|an?|the) (inspection|review|analysis|reading|look|search|exploration)|I (have |just )?(inspected|checked|reviewed|looked (at|through)|read|searched|examined|analy[sz]ed|explored|browsed|opened)|after (inspecting|reviewing|reading|looking at|searching|examining|exploring))\b/i
+const LOOKED_AT = /\b(code|codebase|source|files?|folders?|director(y|ies)|repo(sitor(y|ies))?|project|README|web|pages?|site|documents?)\b/i
+const unfoundedClaim = (answer, toolLog) => {
+  if (toolLog !== '') return false
+  const m = answer.match(CLAIMED_LOOK)
+  return !!m && LOOKED_AT.test(answer.slice(m.index, m.index + m[0].length + 80))
+}
+
+module.exports = { unfoundedClaim, typedDirs, FOLLOW_ON, pointsAtLocalFiles, strength, MIN, needsOf, eligible, ROUTE_SCHEMA, routePrompt, CHECK_SCHEMA, checkPrompt }

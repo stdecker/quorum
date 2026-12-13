@@ -1006,6 +1006,7 @@ async function renderSlidesSettings() {
 function renderLevels() {
   $('#faLocal').checked = state.settings.fileAccess?.local !== false
   $('#faCloud').checked = !!state.settings.fileAccess?.cloud
+  $('#faWeb').checked = state.settings.fileAccess?.web !== false
   const box = $('#levelList'); box.innerHTML = ''
   const levels = state.settings.permissionLevels || []
   const save = () => saveSetting({ permissionLevels: levels })
@@ -1233,6 +1234,7 @@ function wire() {
   $('#setAutoCode').onchange = e => saveSetting({ autoCodeModel: e.target.value })
   $('#setAutoCloud').onchange = e => saveSetting({ autoCloud: e.target.value })
   $('#faLocal').onchange = e => saveSetting({ fileAccess: { ...state.settings.fileAccess, local: e.target.checked } }).then(renderHeader)
+  $('#faWeb').onchange = e => saveSetting({ fileAccess: { ...state.settings.fileAccess, web: e.target.checked } })
   $('#faCloud').onchange = e => saveSetting({ fileAccess: { ...state.settings.fileAccess, cloud: e.target.checked } }).then(renderHeader)
   $('#setAutoCheck').onchange = e => saveSetting({ autoCheck: e.target.checked })
   $('#setAutoMinutes').onchange = e => saveSetting({ autoMinutes: Math.max(0, +e.target.value || 0) })
