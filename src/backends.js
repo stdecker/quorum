@@ -53,7 +53,7 @@ async function ollamaModels({ fresh } = {}) {
       caps = s.capabilities || []
       params = s.details?.parameter_size || params
     } catch {}
-    return { name, size: t.size, params, vision: caps.includes('vision'), thinking: caps.includes('thinking'), modified: t.modified_at }
+    return { name, size: t.size, params, vision: caps.includes('vision'), thinking: caps.includes('thinking'), embedding: caps.includes('embedding') && !caps.includes('completion'), modified: t.modified_at }
   }))
   models.sort((a, b) => a.name.localeCompare(b.name))
   localCache = { at: Date.now(), models }
@@ -68,7 +68,8 @@ async function listModels(localSettings = {}, { includeHidden = false, fresh = f
       id: `ollama:${m.name}`, group: 'Local (free, stays on this PC)', kind: 'ollama', model: m.name,
       label: s.label || prettyLocal(m.name),
       hint: s.hint || LOCAL_HINTS[m.name] || `${m.params || 'Local model'}${m.vision ? ', reads images' : ''}.`,
-      vision: m.vision, thinking: m.thinking, params: m.params, size: m.size, hidden: !!s.hidden,
+      // Embedding models can't chat: they stay out of every model list but show in Settings.
+      vision: m.vision, thinking: m.thinking, params: m.params, size: m.size, hidden: !!s.hidden || m.embedding, embedding: m.embedding,
       ctx: s.ctx || 32768, think: !!s.think, skills: s.skills || [],
     }
   }).filter(m => includeHidden || !m.hidden)
@@ -215,7 +216,7 @@ function transcriptOf(turns, system) {
 }
 
 // turns: [{ role, content, images?: [absolute paths] }]
-async function runOllama({ model, turns, system, ctx, think, onText, signal }) {
+async function runOllama({ model, turns, system, ctx, think, format, onText, signal }) {
   const messages = []
   if (system) messages.push({ role: 'system', content: system })
   for (const t of turns) {
@@ -228,7 +229,7 @@ async function runOllama({ model, turns, system, ctx, think, onText, signal }) {
     res = await fetch(`${OLLAMA}/api/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, stream: true, think: !!think, messages, options: { temperature: 0.2, ...(ctx ? { num_ctx: ctx } : {}) } }),
+      body: JSON.stringify({ model, stream: true, think: !!think, messages, ...(format ? { format } : {}), options: { temperature: 0.2, ...(ctx ? { num_ctx: ctx } : {}) } }),
       signal,
     })
   } catch (e) {

@@ -44,12 +44,19 @@
         <div class="composer" id="composer">
           <div class="attachments" id="attachments"></div>
           <div class="skill-tag hidden" id="skillTag"></div>
+          <div class="slides-bar hidden" id="slidesBar">
+            <label>Template <select id="dkTemplate"></select></label>
+            <label>Talk <select id="dkArc"></select></label>
+            <label>Minutes <input id="dkMinutes" type="number" min="1" max="120" step="1"></label>
+            <label class="check-row hidden" id="dkFreshWrap"><input type="checkbox" id="dkFresh"> New deck</label>
+          </div>
           <textarea id="input" rows="1" placeholder="Message Quorum..." spellcheck="true"></textarea>
           <div class="composer-bar">
             <button class="icon-btn" id="attach" title="Attach files or images"><svg viewBox="0 0 24 24"><path d="m21 11-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l8-8"/></svg></button>
             <button class="icon-btn" id="slashBtn" title="Skills and saved prompts (type /)"><svg viewBox="0 0 24 24"><path d="M15 4 9 20"/></svg></button>
             <button class="model-pill" id="modelPill"><span class="dot" id="modelDot"></span><span id="modelLabel"></span><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
             <button class="quorum-toggle" id="quorumToggle" title="Ask the quorum: send to several models and compare (Ctrl Q)"><span class="venn"><i></i><i></i><i></i></span><span id="quorumLabel">Quorum</span></button>
+            <button class="quorum-toggle slides-toggle" id="slidesToggle" title="Slides: build a deck with your deck-prep skill (Ctrl Shift S)"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4M8 20h8"/></svg><span>Slides</span></button>
             <span class="spacer"></span>
             <span class="hint" id="composerHint"></span>
             <button class="send" id="send" title="Send"><svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
@@ -106,8 +113,10 @@
         <button data-tab="models">Local models</button>
         <button data-tab="permissions">Permissions</button>
         <button data-tab="connectors">Connectors</button>
+        <button data-tab="auto">Auto model</button>
         <button data-tab="quorum">Quorum and checks</button>
         <button data-tab="prompts">Prompts and start screen</button>
+        <button data-tab="slides">Slides</button>
         <button data-tab="usage">Usage</button>
       </nav>
       <div class="tab-body">
@@ -173,6 +182,40 @@
             <textarea id="prText" rows="3" placeholder="The prompt text"></textarea>
             <div class="row"><select id="prModel"></select><label class="check-row"><input type="checkbox" id="prStarter"> Also show on the start screen</label><button class="btn primary" id="prAdd">Save prompt</button></div>
           </div>
+        </section>
+        <section data-pane="auto">
+          <p class="muted small-print">Auto starts with the cheapest model on this list that can do the job, checks its answer with a local model, and moves down the list when the answer falls short. It never goes past the last model on its own; use "Try a stronger model" under an answer for that.</p>
+          <div class="field"><span>Models Auto tries, in order</span><div id="autoLadder"></div></div>
+          <div class="row add-row"><select id="autoAdd"></select><button class="btn" id="autoAddBtn">+ Add</button><button class="btn" id="autoReset">Reset</button></div>
+          <div class="grid2">
+            <label class="field"><span>Local model that picks the model and checks answers</span><select id="setAutoRouter"></select></label>
+            <label class="field"><span>Local model for code tasks</span><select id="setAutoCode"></select></label>
+          </div>
+          <label class="field"><span>Before Auto sends anything off this PC</span><select id="setAutoCloud">
+            <option value="always">Always allow</option>
+            <option value="chat">Ask once in each chat</option>
+            <option value="ask">Ask every time</option>
+            <option value="never">Never; stay on this PC</option>
+          </select></label>
+          <label class="field"><span>Move on when a model hasn't finished after this many minutes (0 = wait as long as it takes; the last model on the list always gets to finish)</span><input id="setAutoMinutes" type="number" min="0" max="60" step="0.5"></label>
+          <label class="check-row"><input type="checkbox" id="setAutoCheck"> Check answers from free models and move up when they fall short</label>
+        </section>
+        <section data-pane="slides">
+          <p class="muted small-print">Slides mode runs your deck-prep skill. A model writes the storyboard and speaker notes; the skill's own scripts build the .pptx, PDF and review sheet. With local models nothing leaves this computer.</p>
+          <div class="grid2">
+            <label class="field"><span>Model that writes storyboards and notes</span><select id="setDeckModel"></select></label>
+            <label class="field"><span>Model that looks over the finished slides (needs to read images)</span><select id="setDeckReview"></select></label>
+          </div>
+          <div class="grid2">
+            <label class="field"><span>Default template</span><select id="setDeckTemplate"></select></label>
+            <label class="field"><span>Default talk type</span><select id="setDeckArc"></select></label>
+          </div>
+          <label class="field"><span>Default length in minutes</span><input id="setDeckMinutes" type="number" min="1" max="120"></label>
+          <div class="field"><span>Templates</span><div id="deckTemplates"></div></div>
+          <div class="row add-row"><button class="btn" id="addTemplate">+ Add a template from a .pptx or .potx</button></div>
+          <label class="field"><span>deck-prep skill folder</span><input id="setDeckDir" placeholder="Default: your .claude\skills\deck-prep"></label>
+          <label class="field"><span>Python command</span><input id="setPython" placeholder="python"></label>
+          <p class="muted small-print" id="deckStatus"></p>
         </section>
         <section data-pane="usage">
           <div id="usageBox"></div>

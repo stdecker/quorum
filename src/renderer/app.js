@@ -31,8 +31,8 @@ const ICON = {
   skill: '<svg viewBox="0 0 24 24"><path d="m12 3 2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.6 6.6 19.5l1.2-6L3.3 9.3l6.1-.7z"/></svg>',
   prompt: '<svg viewBox="0 0 24 24"><path d="M4 5h16v11H8l-4 4z"/></svg>',
 }
-const KIND_COLOR = { claude: 'var(--c-claude)', ollama: 'var(--c-local)', gemini: 'var(--c-gemini)', codex: 'var(--c-chatgpt)', missing: 'var(--faint)' }
-const KIND_NOTE = {
+const KIND_COLOR = { auto: 'linear-gradient(135deg, var(--c-local), var(--c-claude))', claude: 'var(--c-claude)', ollama: 'var(--c-local)', gemini: 'var(--c-gemini)', codex: 'var(--c-chatgpt)', missing: 'var(--faint)' }
+const KIND_NOTE = { auto: 'Auto: starts on this PC and moves up only when needed. You approve before anything leaves this PC (Settings > Auto model).',
   claude: 'Uses your Claude plan. Your skills, plugins, CLAUDE.md and allowed connectors are on.',
   ollama: 'Free. Runs on this computer and nothing leaves it.',
   gemini: 'Sent to Google through your Gemini account. Read-only, no Claude credits.',
@@ -43,7 +43,7 @@ const perms = () => (state.settings.permissionLevels || []).map(l => [l.id, l.la
 const ACCENTS = { teal: '#4fb3a6', blue: '#7da6f0', violet: '#b48ef0', copper: '#d59a6a', rose: '#e08a9b', green: '#8cc56a' }
 
 const state = { models: [], allModels: [], settings: {}, projects: [], chats: [], chat: null, modelId: null, files: [], filter: '',
-  status: {}, skills: [], quorumOn: false, quorumSel: [], skill: null, newProjectId: null, slash: null }
+  status: {}, skills: [], quorumOn: false, quorumSel: [], skill: null, newProjectId: null, slash: null, slidesOn: false, deck: { templates: [], arcs: [] } }
 const runningChats = new Set()
 const modelById = id => state.allModels.find(m => m.id === id) || { id, label: id || 'Model', kind: 'missing', hint: 'Not available' }
 const projectById = id => state.projects.find(p => p.id === id) || null
@@ -191,8 +191,9 @@ let editingProject = null, moveAfterSave = null
 function fillPermSelect(sel, inheritLabel) {
   sel.innerHTML = (inheritLabel ? `<option value="">${esc(inheritLabel)}</option>` : '') + perms().map(([v, l, d]) => `<option value="${v}">${l}: ${esc(d)}</option>`).join('')
 }
-function fillModelSelect(sel, inheritLabel) {
-  sel.innerHTML = (inheritLabel ? `<option value="">${esc(inheritLabel)}</option>` : '') + state.models.map(m => `<option value="${m.id}">${esc(m.label)}</option>`).join('')
+const realModels = () => state.models.filter(m => m.kind !== 'auto')
+function fillModelSelect(sel, inheritLabel, noAuto = false) {
+  sel.innerHTML = (inheritLabel ? `<option value="">${esc(inheritLabel)}</option>` : '') + (noAuto ? realModels() : state.models).map(m => `<option value="${m.id}">${esc(m.label)}</option>`).join('')
 }
 function openProject(p, moveChatId = null) {
   editingProject = p ? { ...p } : { name: '', cwd: null, permission: null, modelId: null, instructions: '' }
@@ -252,7 +253,7 @@ function renderHeader() {
   const p = state.chat ? projectById(state.chat.projectId) : projectById(state.newProjectId)
   const badge = $('#projectBadge'); badge.classList.toggle('hidden', !p); badge.textContent = p?.name || ''
   badge.onclick = () => p && openProject(p)
-  const claude = state.quorumOn ? state.quorumSel.some(id => modelById(id).kind === 'claude') : modelById(state.modelId).kind === 'claude'
+  const claude = state.quorumOn ? state.quorumSel.some(id => modelById(id).kind === 'claude') : ['claude', 'auto'].includes(modelById(state.modelId).kind)
   $('#folderChip').classList.toggle('hidden', !claude)
   $('#permChip').classList.toggle('hidden', !claude)
   const cwd = eff.cwd || ''
@@ -281,7 +282,7 @@ function starterTag(s) {
   if (s.quorum) return 'Several models, compared'
   if (!s.modelId) return 'Current model'
   const m = modelById(s.modelId)
-  return m.kind === 'ollama' ? `${m.label}, local and free` : m.kind === 'claude' ? `${m.label} with your skills` : m.label
+  return m.kind === 'auto' ? 'Auto, local first' : m.kind === 'ollama' ? `${m.label}, local and free` : m.kind === 'claude' ? `${m.label} with your skills` : m.label
 }
 function emptyState() {
   const e = el('div', 'empty')
@@ -364,13 +365,17 @@ function renderMsg(m, isLast) {
     return n
   }
   if (m.role === 'quorum') return renderQuorum(m, isLast)
+  if (m.role === 'deck') return renderDeck(m, isLast)
   const n = el('div', 'msg assistant' + (isLast ? ' last' : '')); n.dataset.id = m.id
-  n.appendChild(whoLine(m, m.role === 'check' ? `Check by ${modelById(m.modelId).label}` : null))
+  n.appendChild(whoLine(m, m.role === 'check' ? `Check by ${modelById(m.modelId).label}` : m.auto && m.modelId !== 'auto' ? `${modelById(m.modelId).label} · Auto` : m.modelId === 'auto' ? 'Auto' : null))
+  if (m.auto) n.appendChild(autoTrail(m))
+  if (m.awaiting) n.appendChild(approvalCard(m))
   n.appendChild(slotBody(m, m.role === 'check' ? 'check-card' : ''))
   if (!m.pending) {
     const a = actionBar()
     if (!m.failed) copyBtn(a, m.text)
     if (m.role === 'assistant' && !m.failed && m.modelId !== judgeId()) a.add(ICON.check, `Check with ${judgeLabel()}`, () => window.hub.check(state.chat.id, m.id), `${judgeLabel()} checks this answer against your question and files`)
+    if (m.role === 'assistant' && isLast && m.stronger) a.add(ICON.up || ICON.retry, `Try ${modelById(m.stronger).label}`, () => window.hub.stronger(state.chat.id, m.id), 'Answer this again with the next stronger model. This answer stays below as an earlier attempt.')
     if (m.role === 'assistant') {
       a.add(ICON.retry, 'Retry', () => resend(m), 'Ask the same question again')
       a.add(ICON.swap, 'Ask another model', e => openModelMenu(e.currentTarget, id => resend(m, id)), 'Send the same question to a different model')
@@ -382,6 +387,71 @@ function renderMsg(m, isLast) {
   return n
 }
 
+// Why Auto picked this model, and what it tried first.
+function autoTrail(m) {
+  const box = el('div', 'auto-trail')
+  const lines = []
+  if (m.auto.why) lines.push(`Picked for: ${esc(m.auto.why)}`)
+  for (const s of m.auto.steps || []) {
+    const who = esc(modelById(s.modelId).label)
+    lines.push(s.outcome === 'failed' ? `${who} couldn't answer: ${esc(s.note)}` : s.outcome === 'replaced' ? `${who} answered first; you asked for a stronger model` : `${who}'s answer fell short${s.note ? `: ${esc(s.note)}` : ''}`)
+  }
+  if (m.auto.note) lines.push(esc(m.auto.note))
+  if (!m.pending && m.auto.checked) lines.push('A local check passed this answer')
+  box.innerHTML = lines.map(l => `<div>${l}</div>`).join('')
+  const earlier = (m.auto.steps || []).filter(s => s.text)
+  for (const s of earlier) {
+    const d = el('details', 'earlier', `<summary>Earlier answer from ${esc(modelById(s.modelId).label)}</summary>`)
+    d.appendChild(md(s.text)); box.appendChild(d)
+  }
+  return box
+}
+function approvalCard(m) {
+  const w = m.awaiting, to = modelById(w.modelId)
+  const c = el('div', 'approve-card', `<b>Send this to ${esc(to.label)}?</b><p>${esc(w.reason.charAt(0).toUpperCase() + w.reason.slice(1))}. Your question${w.files ? ' and attached files' : ''} and this chat's earlier messages would leave this PC.</p>`)
+  const row = el('div', 'row')
+  const btn = (t, choice, cls = 'btn') => { const b = el('button', cls, t); b.onclick = () => window.hub.approve(m.id, choice); row.appendChild(b) }
+  btn('Allow once', 'once', 'btn primary')
+  if (w.perChat) btn('Allow for this chat', 'chat')
+  btn('Keep on this PC', 'local')
+  c.appendChild(row)
+  return c
+}
+
+function renderDeck(m, isLast) {
+  const n = el('div', 'msg assistant deck' + (isLast ? ' last' : '')); n.dataset.id = m.id
+  n.appendChild(whoLine(m, `Slides · ${modelById(m.modelId).label}`))
+  n.appendChild(slotBody({ ...m, outputs: [] }))
+  if (m.thumbs?.length && !m.pending) {
+    const g = el('div', 'slide-grid')
+    m.thumbs.forEach((t, i) => {
+      const f = el('figure', '')
+      const img = el('img'); img.src = fileUrl(t) + `?v=${m.at}-${m.seconds}`; img.loading = 'lazy'; img.onclick = () => lightbox(img.src)
+      f.append(img, el('figcaption', '', `${i + 1}${m.spec?.slides?.[i] ? ` · ${esc(m.spec.slides[i].id)}` : ''}`))
+      g.appendChild(f)
+    })
+    n.appendChild(g)
+  }
+  if (!m.pending && m.outputs?.length) n.appendChild(outputsBlock({ outputs: m.outputs, text: '' }))
+  if (!m.pending && !m.failed) {
+    const a = actionBar()
+    const yaml = m.outputs?.find(f => /deck\.yaml$/.test(f))
+    if (m.stage === 'storyboard' && m.spec) a.add(ICON.tick, 'Approve and build', () => window.hub.buildDeck(state.chat.id, m.id), 'Write speaker notes, then build the .pptx, PDF and review sheet')
+    if (m.stage === 'built') {
+      const pptx = m.outputs.find(f => /\.pptx$/.test(f))
+      if (pptx) a.add(ICON.open, 'Open deck', () => window.hub.openFile(pptx))
+      const rev = m.outputs.find(f => /review\.html$/.test(f))
+      if (rev) a.add(ICON.file, 'Review sheet', () => window.hub.openFile(rev))
+      a.add(ICON.check, `Look over slides`, () => window.hub.reviewDeck(state.chat.id, m.id), `${modelById(state.settings.deckReviewModel).label} checks the slide images for overflow, small text and clutter`)
+      a.add(ICON.retry, 'Rebuild from deck.yaml', () => window.hub.buildDeck(state.chat.id, m.id), 'Rebuild after editing deck.yaml')
+    }
+    if (yaml) a.add(ICON.folder, 'Open folder', () => window.hub.revealFile(yaml))
+    n.appendChild(a)
+  } else if (m.failed && m.spec) {
+    const a = actionBar(); a.add(ICON.retry, 'Try building again', () => window.hub.buildDeck(state.chat.id, m.id)); n.appendChild(a)
+  }
+  return n
+}
 function renderQuorum(q, isLast) {
   const n = el('div', 'msg quorum' + (isLast ? ' last' : '')); n.dataset.id = q.id
   const done = q.answers.filter(a => !a.pending).length
@@ -471,8 +541,32 @@ function setModel(id) {
   if (state.chat) window.hub.updateChat(state.chat.id, { modelId: id })
   renderComposer(); renderHeader()
 }
+function setSlides(on) {
+  state.slidesOn = on
+  if (on) state.quorumOn = false
+  renderComposer(); renderHeader()
+}
+function fillDeckBar() {
+  const s = state.settings, d = state.deck
+  const tpl = $('#dkTemplate'), arc = $('#dkArc')
+  const keepT = tpl.value || s.deckTemplate || d.templates[0]?.slug || '', keepA = arc.value || s.deckArc
+  tpl.innerHTML = d.templates.map(t => `<option value="${esc(t.slug)}">${esc(t.name)}</option>`).join('') + '<option value="__add">Add a template...</option>'
+  tpl.value = d.templates.some(t => t.slug === keepT) ? keepT : (d.templates[0]?.slug || '__add')
+  arc.innerHTML = d.arcs.map(a => `<option value="${esc(a.id)}">${esc(a.id.replace(/-/g, ' '))}${a.minutes ? ` (${esc(a.minutes)} min)` : ''}</option>`).join('')
+  arc.value = d.arcs.some(a => a.id === keepA) ? keepA : (d.arcs[0]?.id || '')
+  if (!$('#dkMinutes').value) $('#dkMinutes').value = s.deckMinutes || 12
+}
+async function loadDeckInfo() { state.deck = await window.hub.deckInfo(); fillDeckBar() }
+async function addTemplateFlow() {
+  const file = await window.hub.pickTemplate(); if (!file) { fillDeckBar(); return null }
+  const name = baseName(file).replace(/\.(pptx|potx|potm)$/i, '').replace(/[_-]+/g, ' ').trim()
+  toast('Reading the template...')
+  try { const r = await window.hub.addTemplate({ file, name }); await loadDeckInfo(); toast(`Added ${name}`); return r } catch (e) { toast(errText(e), 6000); fillDeckBar() }
+  return null
+}
 function setQuorum(on) {
   state.quorumOn = on
+  if (on) state.slidesOn = false
   if (on && state.quorumSel.length < 2) state.quorumSel = (state.settings.quorumModels || []).filter(id => state.models.some(m => m.id === id))
   renderComposer(); renderHeader()
 }
@@ -488,7 +582,12 @@ function renderComposer() {
   $('#footNote').textContent = state.quorumOn
     ? `Sent to ${state.quorumSel.length} models.${kinds.includes('gemini') || kinds.includes('codex') ? ' Includes Google or OpenAI.' : ''}${state.settings.autoCompare ? ` ${judgeLabel()} compares the answers.` : ''}`
     : KIND_NOTE[m.kind] || ''
-  $('#input').placeholder = state.quorumOn ? 'Ask the quorum...' : `Message ${m.label}...`
+  $('#slidesToggle').classList.toggle('on', state.slidesOn)
+  $('#slidesBar').classList.toggle('hidden', !state.slidesOn)
+  const hasDeck = !!state.chat?.messages?.some(x => x.role === 'deck' && x.spec)
+  $('#dkFreshWrap').classList.toggle('hidden', !hasDeck)
+  if (state.slidesOn) $('#footNote').textContent = `${modelById(state.settings.deckModel).label} writes the storyboard; your deck-prep skill builds it.${modelById(state.settings.deckModel).kind === 'ollama' ? ' Stays on this computer.' : ''}`
+  $('#input').placeholder = state.slidesOn ? (hasDeck && !$('#dkFresh').checked ? 'Describe a change to the storyboard...' : 'Describe the talk and attach your material (manuscript, abstract, figures)...') : state.quorumOn ? 'Ask the quorum...' : `Message ${m.label}...`
   $('#composerHint').textContent = state.settings.sendKey === 'ctrl' ? 'Ctrl+Enter to send' : 'Enter to send, Shift+Enter for a new line'
   const busy = state.chat && runningChats.has(state.chat.id)
   const send = $('#send')
@@ -512,11 +611,18 @@ function autosize() { const t = $('#input'); t.style.height = 'auto'; t.style.he
 
 async function doSend(text, files, skill) {
   const quorum = state.quorumOn ? [...state.quorumSel] : null
+  let deck = null
+  if (state.slidesOn) {
+    const template = $('#dkTemplate').value
+    if (!template || template === '__add') { toast('Pick or add a slide template first'); return false }
+    deck = { template, arc: $('#dkArc').value, minutes: +$('#dkMinutes').value || 12, fresh: $('#dkFresh').checked }
+  }
   if (quorum && quorum.length < 2) { toast('Pick at least two models for the quorum'); return false }
   try {
     if (!state.chat) state.chat = await window.hub.createChat({ modelId: state.modelId, projectId: state.newProjectId })
     runningChats.add(state.chat.id)
-    await window.hub.send({ chatId: state.chat.id, text, files, modelId: state.modelId, quorum, skill })
+    await window.hub.send({ chatId: state.chat.id, text, files, modelId: state.modelId, quorum, skill, deck })
+    $('#dkFresh').checked = false
     state.chat = await window.hub.getChat(state.chat.id)
     state.newProjectId = null
     renderAll()
@@ -621,7 +727,7 @@ function openQuorumMenu(anchor) {
     menu.innerHTML = ''
     menu.appendChild(el('div', 'menu-group', `Ask these models (${state.quorumSel.length} picked)`))
     let group = null
-    for (const m of state.models) {
+    for (const m of realModels()) {
       if (m.group !== group) { group = m.group; menu.appendChild(el('div', 'menu-sub', esc(group))) }
       const sel = state.quorumSel.includes(m.id)
       menu.appendChild(modelMenuItem(m, sel, e => {
@@ -723,6 +829,8 @@ function showTab(name) {
   if (name === 'quorum') renderQuorumSettings()
   if (name === 'permissions') renderLevels()
   if (name === 'connectors') renderConnectors()
+  if (name === 'slides') renderSlidesSettings()
+  if (name === 'auto') renderAutoSettings()
 }
 async function openSettings(tab = 'general') {
   const s = state.settings
@@ -750,7 +858,7 @@ async function renderLocalModels() {
     const row = el('div', 'lm' + (m.hidden ? ' is-hidden' : ''))
     const gb = m.size ? `${(m.size / 1e9).toFixed(1)} GB` : ''
     row.innerHTML = `<div class="lm-head"><span class="dot" style="background:var(--c-local)"></span><input class="lm-label" value="${esc(m.label)}" title="Name shown in Quorum"><span class="lm-name">${esc(m.model)}</span></div>
-      <div class="lm-tags">${[m.params, gb, m.vision ? 'reads images' : '', m.thinking ? 'can think step by step' : ''].filter(Boolean).map(t => `<span>${esc(t)}</span>`).join('')}</div>
+      <div class="lm-tags">${[m.embedding ? 'search model, not for chat' : '', m.params, gb, m.vision ? 'reads images' : '', m.thinking ? 'can think step by step' : ''].filter(Boolean).map(t => `<span>${esc(t)}</span>`).join('')}</div>
       <div class="lm-opts">
         <label>Context <select class="lm-ctx">${[8192, 16384, 32768, 65536, 131072].map(v => `<option value="${v}" ${v === m.ctx ? 'selected' : ''}>${v / 1024}k tokens</option>`).join('')}</select></label>
         ${m.thinking ? `<label class="check-row"><input type="checkbox" class="lm-think" ${m.think ? 'checked' : ''}> Think first (slower, sometimes better)</label>` : ''}
@@ -800,15 +908,61 @@ async function startPull() {
 function renderQuorumSettings() {
   const box = $('#setQuorumModels'); box.innerHTML = ''
   const sel = new Set(state.settings.quorumModels || [])
-  for (const m of state.models) {
+  for (const m of realModels()) {
     const l = el('label', 'check-row', `<input type="checkbox" ${sel.has(m.id) ? 'checked' : ''}><span class="dot" style="background:${KIND_COLOR[m.kind]}"></span>${esc(m.label)}`)
     l.querySelector('input').onchange = e => { e.target.checked ? sel.add(m.id) : sel.delete(m.id); saveSetting({ quorumModels: [...sel] }); state.quorumSel = [...sel] }
     box.appendChild(l)
   }
   $('#setAutoCompare').checked = !!state.settings.autoCompare
-  fillModelSelect($('#setJudge')); $('#setJudge').value = judgeId()
+  fillModelSelect($('#setJudge'), null, true); $('#setJudge').value = judgeId()
   $('#setCompareRules').value = state.settings.compareRules || ''
   $('#setCheckRules').value = state.settings.checkRules || ''
+}
+
+// ---------- auto settings ----------
+function renderAutoSettings() {
+  const s = state.settings, ladder = [...(s.autoLadder || [])]
+  const save = () => saveSetting({ autoLadder: ladder }).then(renderAutoSettings)
+  const box = $('#autoLadder'); box.innerHTML = ''
+  ladder.forEach((id, i) => {
+    const m = modelById(id)
+    const row = el('div', 'prompt-row', `<span class="dot" style="background:${KIND_COLOR[m.kind]}"></span><div><b>${i + 1}. ${esc(m.label)}</b><small>${m.kind === 'ollama' ? 'On this PC, free' : m.kind === 'claude' ? 'Claude, uses your plan' : m.kind === 'missing' ? 'Not installed' : 'Your account, leaves this PC'}</small></div>`)
+    const act = el('div', 'row')
+    const b = (t, fn, title) => { const x = el('button', 'icon-btn', t); x.title = title; x.onclick = fn; act.appendChild(x) }
+    if (i > 0) b('↑', () => { ladder.splice(i - 1, 0, ladder.splice(i, 1)[0]); save() }, 'Try earlier')
+    if (i < ladder.length - 1) b('↓', () => { ladder.splice(i + 1, 0, ladder.splice(i, 1)[0]); save() }, 'Try later')
+    b(ICON.x, () => { if (ladder.length < 2) return toast('Keep at least one model'); ladder.splice(i, 1); save() }, 'Remove')
+    row.appendChild(act); box.appendChild(row)
+  })
+  $('#autoAdd').innerHTML = realModels().filter(m => !ladder.includes(m.id)).map(m => `<option value="${m.id}">${esc(m.label)}</option>`).join('')
+  const locals = realModels().filter(m => m.kind === 'ollama')
+  const opts = locals.map(m => `<option value="${m.id}">${esc(m.label)}</option>`).join('')
+  $('#setAutoRouter').innerHTML = opts; $('#setAutoRouter').value = s.autoRouter
+  $('#setAutoCode').innerHTML = '<option value="">None</option>' + opts; $('#setAutoCode').value = s.autoCodeModel || ''
+  $('#setAutoCloud').value = s.autoCloud || 'chat'
+  $('#setAutoCheck').checked = s.autoCheck !== false
+  $('#setAutoMinutes').value = s.autoMinutes ?? 3
+}
+
+// ---------- slides settings ----------
+async function renderSlidesSettings() {
+  await loadDeckInfo()
+  const s = state.settings, d = state.deck
+  fillModelSelect($('#setDeckModel'), null, true); $('#setDeckModel').value = s.deckModel
+  const vis = state.models.filter(m => m.vision)
+  $('#setDeckReview').innerHTML = vis.map(m => `<option value="${m.id}">${esc(m.label)}</option>`).join(''); $('#setDeckReview').value = s.deckReviewModel
+  $('#setDeckTemplate').innerHTML = '<option value="">First one</option>' + d.templates.map(t => `<option value="${esc(t.slug)}">${esc(t.name)}</option>`).join(''); $('#setDeckTemplate').value = s.deckTemplate || ''
+  $('#setDeckArc').innerHTML = d.arcs.map(a => `<option value="${esc(a.id)}">${esc(a.id.replace(/-/g, ' '))}</option>`).join(''); $('#setDeckArc').value = s.deckArc
+  $('#setDeckMinutes').value = s.deckMinutes
+  $('#setDeckDir').value = s.deckPrepDir || ''; $('#setPython').value = s.pythonPath || ''
+  const box = $('#deckTemplates'); box.innerHTML = ''
+  if (!d.templates.length) box.appendChild(el('div', 'muted small-print', 'No templates yet. Add one below.'))
+  for (const t of d.templates) {
+    const row = el('div', 'prompt-row', `${ICON.file}<div><b>${esc(t.name)}</b><small>${t.mode === 'library' ? 'Built from example slides' : 'Layout template'}${t.aspect ? ` · aspect ${esc(t.aspect)}` : ''}</small></div>`)
+    const o = el('button', 'icon-btn', ICON.folder); o.title = 'Show folder'; o.onclick = () => window.hub.revealFile(t.dir + '\\profile.json')
+    row.appendChild(o); box.appendChild(row)
+  }
+  $('#deckStatus').textContent = d.skill ? `deck-prep found at ${d.dir}. Templates are kept in ${d.templates.length ? d.templates[0].dir.replace(/[\\/][^\\/]+$/, '') : 'your deck-templates folder'}.` : `deck-prep not found at ${d.dir}. Set the folder above.`
 }
 
 // ---------- permission levels ----------
@@ -1022,7 +1176,25 @@ function wire() {
   $('#setAbout').onchange = e => saveSetting({ aboutMe: e.target.value })
   $('#setStyle').onchange = e => saveSetting({ responseStyle: e.target.value })
   $('#setAutoCompare').onchange = e => saveSetting({ autoCompare: e.target.checked })
+  $('#slidesToggle').onclick = e => { e.stopPropagation(); setSlides(!state.slidesOn); if (state.slidesOn) loadDeckInfo() }
+  $('#dkTemplate').onchange = e => { if (e.target.value === '__add') addTemplateFlow() }
+  $('#dkFresh').onchange = () => renderComposer()
+  $('#setDeckModel').onchange = e => saveSetting({ deckModel: e.target.value })
+  $('#setDeckReview').onchange = e => saveSetting({ deckReviewModel: e.target.value })
+  $('#setDeckTemplate').onchange = e => saveSetting({ deckTemplate: e.target.value })
+  $('#setDeckArc').onchange = e => saveSetting({ deckArc: e.target.value })
+  $('#setDeckMinutes').onchange = e => saveSetting({ deckMinutes: +e.target.value || 12 })
+  $('#setDeckDir').onchange = e => saveSetting({ deckPrepDir: e.target.value.trim() }).then(renderSlidesSettings)
+  $('#setPython').onchange = e => saveSetting({ pythonPath: e.target.value.trim() || 'python' })
+  $('#addTemplate').onclick = () => addTemplateFlow().then(renderSlidesSettings)
   $('#setJudge').onchange = e => saveSetting({ judgeModel: e.target.value })
+  $('#autoAddBtn').onclick = () => { const id = $('#autoAdd').value; if (id) saveSetting({ autoLadder: [...state.settings.autoLadder, id] }).then(renderAutoSettings) }
+  $('#autoReset').onclick = async () => { const d = await window.hub.settingsDefaults(); await saveSetting({ autoLadder: d.autoLadder }); renderAutoSettings() }
+  $('#setAutoRouter').onchange = e => saveSetting({ autoRouter: e.target.value })
+  $('#setAutoCode').onchange = e => saveSetting({ autoCodeModel: e.target.value })
+  $('#setAutoCloud').onchange = e => saveSetting({ autoCloud: e.target.value })
+  $('#setAutoCheck').onchange = e => saveSetting({ autoCheck: e.target.checked })
+  $('#setAutoMinutes').onchange = e => saveSetting({ autoMinutes: Math.max(0, +e.target.value || 0) })
   $('#setCompareRules').onchange = e => saveSetting({ compareRules: e.target.value })
   $('#setCheckRules').onchange = e => saveSetting({ checkRules: e.target.value })
   const defaults = () => window.hub.settingsDefaults()
@@ -1047,6 +1219,7 @@ function wire() {
     if (e.ctrlKey && k === 'b') { e.preventDefault(); document.body.classList.toggle('collapsed') }
     if (e.ctrlKey && k === 'k') { e.preventDefault(); $('#search').focus() }
     if (e.ctrlKey && k === 'q') { e.preventDefault(); setQuorum(!state.quorumOn) }
+    if (e.ctrlKey && e.shiftKey && k === 's') { e.preventDefault(); setSlides(!state.slidesOn); if (state.slidesOn) loadDeckInfo() }
     if (e.ctrlKey && e.key === ',') { e.preventDefault(); openSettings() }
     if (e.key === 'Escape') { closeMenus(); document.querySelectorAll('.modal-back.on, .lightbox.on').forEach(m => m.classList.remove('on')) }
   })
@@ -1066,7 +1239,7 @@ async function init() {
   wire()
   state.settings = await window.hub.settings()
   applyLook()
-  await Promise.all([reloadModels(), refreshStatus(), window.hub.skills().then(s => { state.skills = s })])
+  await Promise.all([reloadModels(), refreshStatus(), window.hub.skills().then(s => { state.skills = s }), loadDeckInfo()])
   state.quorumSel = (state.settings.quorumModels || []).filter(id => state.models.some(m => m.id === id))
   await refreshChats()
   setInterval(refreshStatus, 30000)

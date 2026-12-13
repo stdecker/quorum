@@ -6,6 +6,8 @@ Claude runs through Claude Code, so your skills, plugins, `CLAUDE.md` and connec
 
 ## Features
 
+- **Auto model.** The default. A local model sorts each request by difficulty and whether it needs tools, then the cheapest suitable model answers: small local, then strong local, then Gemini or ChatGPT, then Claude. A local check reviews answers from free models and passes the request up when one falls short or runs past a time limit. It asks before anything leaves your PC (always, once per chat, every time, or never), and the order is yours to change.
+- **Slides.** Describe a talk and attach your material. A local model writes a storyboard for your approval, then speaker notes, and a deck-building skill makes the .pptx, PDF and review sheet from your own template.
 - **Chats and projects.** Each project can have its own folder, default model, permission level and instructions, and any chat can override them.
 - **Ask the quorum.** Send one message to several models, see the answers side by side, then have a model of your choice list where they agree, where they disagree and which claims to verify.
 - **Check.** Have a second model check an answer against your question and files.
@@ -23,6 +25,7 @@ Install whichever of these you plan to use. Quorum shows which ones it finds.
 - [Claude Code](https://docs.claude.com/en/docs/claude-code), signed in
 - [Gemini CLI](https://github.com/google-gemini/gemini-cli) and/or [Codex CLI](https://github.com/openai/codex), signed in
 - [pandoc](https://pandoc.org), only for Word export
+- For Slides: Python 3 and a `deck-prep` skill in `~/.claude/skills/deck-prep` (with `build_deck.py` and `render.py`), plus LibreOffice and Poppler for the PDF and slide images
 
 ## Run it
 

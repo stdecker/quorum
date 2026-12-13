@@ -396,3 +396,24 @@ table.usage td:last-child { text-align: right; font-variant-numeric: tabular-num
 .starter-row textarea { border-radius: 8px; border: 1px solid var(--line); background: var(--surface); padding: 6px 8px; outline: 0; resize: vertical; color: var(--text); }
 .starter-row .row select { flex: 1; }
 #settingsTabs.searching button.on { background: none; box-shadow: none; color: var(--muted); font-weight: 400; }
+/* slides */
+.slides-toggle svg { width: 16px; height: 16px; }
+.slides-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 12.5px; color: var(--muted); padding: 2px 0 8px; border-bottom: 1px solid var(--line); margin-bottom: 6px; }
+.slides-bar select, .slides-bar input[type=number] { height: 28px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); margin-left: 4px; padding: 0 6px; max-width: 200px; }
+.slides-bar input[type=number] { width: 64px; }
+.slide-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; margin-top: 12px; }
+.slide-grid figure { margin: 0; }
+.slide-grid img { width: 100%; border-radius: 6px; border: 1px solid var(--line); cursor: zoom-in; background: #fff; display: block; }
+.slide-grid figcaption { font-size: 11px; color: var(--faint); padding-top: 3px; }
+.msg.deck .body table { font-size: .92em; }
+.msg.deck details { margin-top: 8px; }
+.msg.deck summary { cursor: pointer; color: var(--muted); }
+
+/* Auto mode */
+.auto-trail { font-size: 12px; color: var(--muted); margin: -2px 0 8px 34px; display: grid; gap: 2px; }
+.auto-trail details.earlier { margin-top: 4px; }
+.auto-trail details.earlier summary { cursor: pointer; color: var(--muted); }
+.auto-trail details.earlier > div { border-left: 2px solid var(--line); padding: 4px 10px; margin-top: 4px; color: var(--text); font-size: 13px; }
+.approve-card { margin: 4px 0 10px 34px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.approve-card p { margin: 4px 0 10px; color: var(--muted); font-size: 13px; }
+.approve-card .row { display: flex; gap: 8px; flex-wrap: wrap; }

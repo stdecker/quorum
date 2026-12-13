@@ -35,7 +35,12 @@ let win
 
 // ---------- settings and storage ----------
 const DEFAULT_SETTINGS = {
-  defaultModel: 'claude-sonnet',
+  defaultModel: 'auto',
+  // Auto mode: tried in this order, cheapest first. Auto never goes past the last one on its own.
+  autoLadder: ['ollama:gemma4:e4b', 'ollama:gemma4-26b-32k', 'gemini', 'chatgpt', 'claude-haiku', 'claude-sonnet'],
+  autoRouter: 'ollama:gemma4-26b-32k', autoCodeModel: 'ollama:devstral-small-2:24b', autoCheck: true,
+  autoCloud: 'chat', // always | chat (ask once per chat) | ask (every time) | never
+  autoMinutes: 3, // move on when a model hasn't finished in this time (0 = no limit; the last model on the list has none)
   defaultCwd: path.join(os.homedir(), 'Documents'),
   permission: 'safe',
   theme: 'dark', accent: 'teal', fontSize: 'normal', sendKey: 'enter',
@@ -57,6 +62,9 @@ const DEFAULT_SETTINGS = {
     { title: 'Review a manuscript', text: 'Do a full review of the attached manuscript: inconsistent numbers between sections, claims the data do not support, statistics problems and reporting gaps.', modelId: 'claude-sonnet' },
     { title: 'Ask the quorum', text: 'What are the strongest objections a reviewer could raise to this argument, and how would you answer each?', quorum: true },
   ],
+  // Slides (deck-prep). Empty model ids fall back to the first suitable local model.
+  deckModel: 'ollama:gemma4-26b-32k', deckReviewModel: 'ollama:gemma4-26b-32k', deckTemplate: '', deckArc: 'conference-talk', deckMinutes: 12,
+  deckPrepDir: '', pythonPath: 'python',
   bounds: null,
 }
 const levelOf = id => { const l = getSettings().permissionLevels; return l.find(x => x.id === id) || l[0] || { commands: [] } }
@@ -71,7 +79,9 @@ function writeJson(file, value) {
 }
 function getSettings() {
   const s = { ...DEFAULT_SETTINGS, ...readJson(SETTINGS(), {}) }
+  if (!s.autoIntroduced) { s.defaultModel = 'auto'; s.autoIntroduced = true; try { writeJson(SETTINGS(), s) } catch {} }
   s.defaultModel = B.resolveModelId(s.defaultModel)
+  if (!Array.isArray(s.autoLadder) || !s.autoLadder.length) s.autoLadder = DEFAULT_SETTINGS.autoLadder
   s.quorumModels = s.quorumModels.map(B.resolveModelId)
   if (!Array.isArray(s.permissionLevels) || !s.permissionLevels.length) s.permissionLevels = DEFAULT_SETTINGS.permissionLevels
   if (!s.compareRules?.trim()) s.compareRules = B.COMPARE_RULES
@@ -196,7 +206,8 @@ async function models({ fresh = false } = {}) {
   modelCache = await B.listModels(getSettings().localModels, { includeHidden: true, fresh })
   return modelCache
 }
-const modelInfo = id => modelCache.find(m => m.id === B.resolveModelId(id)) || { id, label: id, kind: 'missing' }
+const AUTO = { id: 'auto', group: 'Auto', label: 'Auto', kind: 'auto', vision: true, hint: 'Starts on this PC and moves up to a stronger model only when needed.' }
+const modelInfo = id => (id === 'auto' ? AUTO : modelCache.find(m => m.id === B.resolveModelId(id)) || { id, label: id, kind: 'missing' })
 const send = (channel, payload) => win && !win.isDestroyed() && win.webContents.send(channel, payload)
 
 function userContent(msg, { inlineFiles }) {
@@ -217,6 +228,8 @@ function quorumText(m) {
   return m.answers.filter(a => !a.failed && a.text).map(a => `Answer from ${modelInfo(a.modelId).label}:\n${a.text}`).join('\n\n---\n\n')
 }
 function assistantText(m) { return m.role === 'quorum' ? quorumText(m) : m.text }
+const S = require('./slides')
+const A = require('./auto')
 const isTurn = m => (m.role === 'user' || m.role === 'assistant' || m.role === 'quorum') && !m.failed
 
 function historyTurns(chat, uptoIndex, { vision }) {
@@ -287,12 +300,12 @@ function saveRun(chat) {
   const fresh = loadChat(chat.id)
   if (!fresh) return // deleted while answering
   // Keep renames, moves and settings made while answering; take the messages and Claude session from this run.
-  saveChat({ ...fresh, messages: chat.messages, modelId: chat.modelId, claudeSessionId: chat.claudeSessionId,
+  saveChat({ ...fresh, messages: chat.messages, modelId: chat.modelId, claudeSessionId: chat.claudeSessionId, cloudOK: chat.cloudOK || fresh.cloudOK || false,
     claudeSyncedCount: chat.claudeSyncedCount, title: fresh.title === 'New chat' ? chat.title : fresh.title })
 }
 const slot = (modelId, extra = {}) => ({ id: msgId(), role: 'assistant', text: '', modelId, activity: [], outputs: [], at: Date.now(), pending: true, ...extra })
 
-async function sendMessage({ chatId, text, files, modelId, quorum, skill }) {
+async function sendMessage({ chatId, text, files, modelId, quorum, skill, deck }) {
   const chat = loadChat(chatId)
   if (!chat) throw new Error('Chat not found')
   if (running.has(chatId)) throw new Error('This chat is still answering')
@@ -301,13 +314,29 @@ async function sendMessage({ chatId, text, files, modelId, quorum, skill }) {
   const user = { id: msgId(), role: 'user', text, skill: skill || null, at: Date.now(),
     files: attached.map(a => ({ name: a.name, path: a.path, image: !!a.image, chars: a.chars, text: a.image ? undefined : (a.chars <= MAX_FILE_CHARS ? a.text : null) })) }
   if (chat.title === 'New chat') chat.title = text.replace(/\s+/g, ' ').trim().slice(0, 60) || 'New chat'
-  if (quorum?.length) {
+  if (deck) {
+    const prev = [...chat.messages].reverse().find(m => m.role === 'deck' && m.spec)
+    const d = slot(deckModelId(modelId), { role: 'deck', stage: 'storyboard', opts: { ...deck, ...(prev && !deck.fresh ? { dir: prev.opts.dir } : {}) } })
+    chat.messages.push(user, d)
+    saveChat(chat)
+    const ac = new AbortController(); running.set(chatId, ac)
+    send('chat:changed', { chatId })
+    void runDeck(chat, d, ac, () => planDeck(chat, d, user, prev && !deck.fresh ? prev : null, ac.signal))
+  } else if (quorum?.length) {
     const q = { id: msgId(), role: 'quorum', at: Date.now(), pending: true, answers: quorum.map(id => slot(B.resolveModelId(id))), compare: null }
     chat.messages.push(user, q)
     saveChat(chat)
     const ac = new AbortController(); running.set(chatId, ac)
     send('chat:changed', { chatId })
     void answerQuorum(chat, q, ac)
+  } else if ((modelId || chat.modelId) === 'auto') {
+    const reply = slot('auto', { auto: { steps: [] } })
+    chat.messages.push(user, reply)
+    chat.modelId = 'auto'
+    saveChat(chat)
+    const ac = new AbortController(); running.set(chatId, ac)
+    send('chat:changed', { chatId })
+    void autoAnswer(chat, reply, ac)
   } else {
     const info = modelInfo(modelId || chat.modelId)
     const reply = slot(info.id)
@@ -321,11 +350,157 @@ async function sendMessage({ chatId, text, files, modelId, quorum, skill }) {
   return { chatId }
 }
 
-async function answer(chat, reply, info, ac) {
+// ---------- slides ----------
+// The model that writes storyboards and notes: Settings > Slides, else the chat's model.
+function deckModelId(fallback) {
+  const ok = id => id && !['missing', 'auto'].includes(modelInfo(id).kind)
+  const want = B.resolveModelId(getSettings().deckModel || '')
+  if (ok(want)) return want
+  const fb = B.resolveModelId(fallback || getSettings().defaultModel)
+  return ok(fb) ? fb : (autoRouterId() || 'claude-sonnet')
+}
+function deckReviewId() {
+  const want = B.resolveModelId(getSettings().deckReviewModel || '')
+  if (want && modelInfo(want).vision) return want
+  return modelCache.find(m => m.kind === 'ollama' && m.vision && !m.hidden)?.id || 'claude-sonnet'
+}
+const popplerDir = () => { const p = findPdftotext(); return p && path.isAbsolute(p) ? path.dirname(p) : '' }
+
+// Any model, one prompt, text back. Local models get the JSON schema enforced by Ollama.
+async function askModel(modelId, prompt, { schema, images = [], cwd, signal, onText = () => {} } = {}) {
+  const info = modelInfo(modelId)
+  if (info.kind === 'missing') throw new Error(`The model "${modelId}" isn't available. Pick another in Settings > Slides.`)
+  if (info.kind === 'ollama') return B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt, images }], ctx: Math.max(info.ctx || 0, 32768), think: info.think, format: schema, onText, signal })
+  const ask = schema ? `${prompt}\n\nJSON schema to follow:\n${JSON.stringify(schema)}` : prompt
+  if (info.kind === 'claude') return B.runClaude({ model: info.model, prompt: images.length ? `${ask}\n\nImages (look at them with the Read tool):\n${images.join('\n')}` : ask, cwd, level: levelOf('safe'), connectors: [], onText, signal })
+  return B.runCli({ kind: info.kind, turns: [{ role: 'user', content: ask }], images: info.kind === 'codex' ? images : [], onText, signal, userData: USER() })
+}
+
+function deckMaterial(chat, upto) {
+  // Every document and image the user attached in this chat so far.
+  const users = chat.messages.slice(0, upto + 1).filter(m => m.role === 'user')
+  const docs = users.flatMap(m => (m.files || []).filter(f => !f.image))
+  const figures = [...new Set(users.flatMap(m => (m.files || []).filter(f => f.image).map(f => f.path)))]
+  const material = docs.map(f => `--- File: ${f.name} ---\n${f.text ?? `(too long to include: ${f.path})`}\n--- End of ${f.name} ---`).join('\n\n')
+  return { material, figures }
+}
+
+async function runDeck(chat, d, ac, job) {
+  const started = Date.now()
+  try { await job() } catch (e) { if (ac.signal.aborted) d.stopped = true; else failSlot(d, e) } finally {
+    d.pending = false
+    d.seconds = Math.round((Date.now() - started) / 1000)
+    running.delete(chat.id)
+    saveRun(chat)
+    send('chat:changed', { chatId: chat.id })
+  }
+}
+const deckPush = (chat, d) => send('chat:stream', { chatId: chat.id, msgId: d.id, text: d.text, activity: d.activity })
+
+async function planDeck(chat, d, user, prev, signal) {
+  const s = getSettings()
+  if (!S.status(s).skill) throw new Error(`The deck-prep skill wasn't found at ${S.status(s).dir}. Set its folder in Settings > Slides.`)
+  const o = d.opts
+  const arc = S.listArcs(s).find(a => a.id === o.arc) || null
+  const tpl = S.listTemplates().find(t => t.slug === o.template)
+  if (!tpl) throw new Error('Pick a slide template first (the Slides bar above the message box), or add one from a .pptx or .potx file.')
+  const { material, figures } = deckMaterial(chat, chat.messages.indexOf(user))
+  const { prompt, roles } = S.storyboardPrompt(s, { request: user.text, material, figures, template: o.template, arc, minutes: +o.minutes || 12, current: prev?.spec ? { title: prev.spec.deck.title, slides: prev.spec.slides.map(({ notes, ...x }) => x) } : null })
+  d.activity.push(`${prev ? 'Revising' : 'Writing'} the storyboard with ${modelInfo(d.modelId).label}`); deckPush(chat, d)
+  let chars = 0
+  const r = await askModel(d.modelId, prompt, { schema: S.schema(roles), cwd: effective(chat).cwd, signal, onText: t => { if (t.length - chars > 400) { chars = t.length; d.activity[d.activity.length - 1] = `Writing the storyboard (${Math.round(t.length / 1000)}k characters)`; deckPush(chat, d) } } })
+  if (r.aborted) { d.stopped = true; return }
+  if (r.cost) d.cost = r.cost
+  let spec = S.toSpec(S.parseJson(r.text), { template: o.template, arc, minutes: +o.minutes || 12, figures, previous: prev?.spec })
+  const total = () => spec.slides.reduce((a, x) => a + (x.minutes || 0), 0)
+  if (total() > spec.deck.minutes * 1.1) {
+    d.activity.push(`Planned ${+total().toFixed(1)} min for a ${spec.deck.minutes}-min talk; fitting it to time`); deckPush(chat, d)
+    const t = await askModel(d.modelId, S.timingPrompt(spec, spec.deck.minutes), { schema: S.schema(roles), cwd: effective(chat).cwd, signal })
+    if (t.aborted) { d.stopped = true; return }
+    try { spec = S.toSpec(S.parseJson(t.text), { template: o.template, arc, minutes: spec.deck.minutes, figures, previous: spec }) } catch {}
+  }
+  const dir = o.dir || path.join(effective(chat).cwd, 'Slides', `${S.slugify(spec.deck.title)}-${new Date().toISOString().slice(0, 10)}`)
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'deck.yaml'), JSON.stringify(spec, null, 2), 'utf8')
+  d.opts = { ...o, dir }
+  d.spec = spec
+  d.text = S.storyboardTable(spec, { templateName: tpl.name, arcId: arc?.id })
+  d.outputs = [path.join(dir, 'deck.yaml')]
+}
+
+// After approval: notes, then deck-prep builds and renders.
+async function buildDeck({ chatId, msgId: id }) {
+  const chat = loadChat(chatId)
+  if (!chat) throw new Error('Chat not found')
+  if (running.has(chatId)) throw new Error('This chat is still answering')
+  await models()
+  const d = chat.messages.find(m => m.id === id && m.role === 'deck')
+  if (!d?.opts?.dir) throw new Error('That storyboard could not be found')
+  // deck.yaml on disk wins, so edits made by hand are kept.
+  try { d.spec = await S.readSpec(getSettings(), path.join(d.opts.dir, 'deck.yaml')) } catch (e) { throw new Error(`deck.yaml could not be read: ${e.message}`) }
+  Object.assign(d, { pending: true, failed: false, error: undefined, stopped: false, stage: 'building', activity: [] })
+  const ac = new AbortController(); running.set(chatId, ac)
+  saveChat(chat); send('chat:changed', { chatId })
+  const storyboard = d.text
+  void runDeck(chat, d, ac, async () => {
+    const s = getSettings()
+    const user = [...chat.messages.slice(0, chat.messages.indexOf(d))].reverse().find(m => m.role === 'user')
+    const { material } = deckMaterial(chat, chat.messages.indexOf(user))
+    const need = d.spec.slides.filter(sl => !sl.notes)
+    if (need.length) {
+      d.activity.push(`Writing speaker notes with ${modelInfo(d.modelId).label}`); deckPush(chat, d)
+      const r = await askModel(d.modelId, S.notesPrompt({ slides: need }, material), {
+        schema: { type: 'object', required: ['notes'], properties: { notes: { type: 'array', items: { type: 'object', required: ['id', 'notes'], properties: { id: { type: 'string' }, notes: { type: 'string' } } } } } },
+        cwd: effective(chat).cwd, signal: ac.signal })
+      if (r.aborted) { d.stopped = true; return }
+      if (r.cost) d.cost = (d.cost || 0) + r.cost
+      for (const n of S.parseJson(r.text).notes || []) { const sl = d.spec.slides.find(x => x.id === n.id); if (sl && n.notes) sl.notes = n.notes.trim() }
+    }
+    const out = await S.buildAndRender(s, d.opts.dir, d.spec, { envPath: popplerDir(), signal: ac.signal, onActivity: a => { d.activity.push(a); deckPush(chat, d) } })
+    d.stage = 'built'
+    d.thumbs = out.thumbs
+    d.outputs = out.files
+    d.check = out.check
+    d.text = `${S.buildSummary(d.spec, d.opts.dir, out.check, out.build)}\n\n<details><summary>Storyboard</summary>\n\n${storyboard.replace(/^\*\*Storyboard[^\n]*\n\n/, '').replace(/\n\nCheck the order[\s\S]*$/, '')}\n\n</details>`
+  })
+  return true
+}
+
+// A local vision model looks at the slide images and lists problems only.
+async function reviewDeck({ chatId, msgId: id }) {
+  const chat = loadChat(chatId)
+  if (!chat) throw new Error('Chat not found')
+  if (running.has(chatId)) throw new Error('This chat is still answering')
+  await models()
+  const d = chat.messages.find(m => m.id === id && m.role === 'deck')
+  if (!d?.thumbs?.length) throw new Error('Build the deck first')
+  const rev = slot(deckReviewId(), { role: 'check', checks: d.id })
+  chat.messages.splice(chat.messages.indexOf(d) + 1, 0, rev)
+  const ac = new AbortController(); running.set(chatId, ac)
+  saveChat(chat); send('chat:changed', { chatId })
   const started = Date.now()
   try {
-    finishSlot(reply, await runSlot(chat, reply, info, chat.messages.indexOf(reply), ac.signal, { useSession: true }), started)
+    const titles = d.spec.slides.map((sl, i) => `${i + 1}. ${sl.title}`).join('\n')
+    const prompt = `These are the slides of a research talk, in order (one image per slide). Look at each image and report only visible problems: text that overflows its box or runs into other text, text too small to read from the back of a room, crowded slides, figures that are unreadable or cut off, low contrast, and yellow-highlighted [placeholders] still to fill. Name the slide number for each problem. Don't comment on wording or style. If there are no problems, reply only "Looks good."\n\nSlide titles:\n${titles}`
+    const r = await askModel(rev.modelId, prompt, { images: d.thumbs.slice(0, 30), cwd: effective(chat).cwd, signal: ac.signal,
+      onText: t => { rev.text = t; send('chat:stream', { chatId, msgId: rev.id, text: t, activity: [] }) } })
+    finishSlot(rev, r, started)
+  } catch (e) { failSlot(rev, e) } finally {
+    rev.pending = false
+    rev.seconds = Math.round((Date.now() - started) / 1000)
+    running.delete(chatId)
+    saveRun(chat)
+    send('chat:changed', { chatId })
+  }
+  return true
+}
+
+async function answer(chat, reply, info, ac, { useSession = true } = {}) {
+  const started = Date.now()
+  try {
+    finishSlot(reply, await runSlot(chat, reply, info, chat.messages.indexOf(reply), ac.signal, { useSession }), started)
   } catch (e) { failSlot(reply, e) } finally {
+    reply.stronger = nextStronger(chat, reply)
     reply.pending = false
     reply.seconds = Math.round((Date.now() - started) / 1000)
     running.delete(chat.id)
@@ -356,6 +531,181 @@ async function answerQuorum(chat, q, ac) {
     saveRun(chat)
     send('chat:changed', { chatId: chat.id })
   }
+}
+
+// ---------- auto mode ----------
+const approvals = new Map() // answer id -> resolve(choice)
+function autoRouterId() {
+  const want = B.resolveModelId(getSettings().autoRouter || '')
+  const ok = m => m && m.kind === 'ollama' && !m.embedding
+  if (ok(modelInfo(want))) return want
+  const locals = modelCache.filter(m => ok(m) && !m.hidden)
+  return (locals.find(m => A.strength(m) >= 2) || locals[0])?.id || null
+}
+function questionOf(chat, reply) {
+  const i = chat.messages.indexOf(reply)
+  return { upto: i, question: chat.messages[i - 1] }
+}
+// The ordered models Auto may use for this question, and where to start.
+async function routeFor(chat, question, signal, onStep) {
+  const s = getSettings()
+  const need = A.needsOf(question, MAX_FILE_CHARS)
+  const why = []
+  if (need.scriptSkill) { need.tools = true; why.push(`the ${question.skill} skill runs scripts, which needs Claude`) }
+  if (need.long) why.push('an attached file is too long for the local models')
+  if (need.images) why.push('it has images, so only models that read images')
+  let level = 'moderate', code = false
+  const router = autoRouterId()
+  if (!need.tools && router) {
+    onStep(`Choosing a model with ${modelInfo(router).label}`)
+    const files = (question.files || []).map(f => `${f.name}${f.image ? ' (image)' : f.chars ? ` (${f.chars.toLocaleString()} characters)` : ''}`).join(', ')
+    try {
+      const info = modelInfo(router)
+      const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: A.routePrompt(question, files, chat.messages.indexOf(question) > 0) }], ctx: 8192, format: A.ROUTE_SCHEMA, onText: () => {}, signal })
+      const v = JSON.parse(r.text.trim().replace(/^```(?:json)?|```$/g, ''))
+      if (A.MIN[v.level]) level = v.level
+      code = !!v.code
+      if (v.tools) { need.tools = true; why.unshift(v.why ? `${v.why}; needs tools only Claude has` : 'needs tools only Claude has') }
+      else if (v.why) why.unshift(`${v.why} (${level})`)
+    } catch (e) { if (signal.aborted) throw e; why.push('the router model didn\'t answer, so starting at a strong local model') }
+  }
+  let ids = [...s.autoLadder]
+  const codeId = B.resolveModelId(s.autoCodeModel || '')
+  if (code && modelInfo(codeId).kind === 'ollama' && !ids.includes(codeId)) {
+    const at = ids.findIndex(id => A.strength(modelInfo(id)) >= 2)
+    ids.splice(at < 0 ? ids.length : at, 0, codeId)
+  }
+  let list = ids.map(modelInfo).filter(m => A.eligible(m, need))
+  if (need.tools && !list.length) list = [modelInfo('claude-sonnet')]
+  let start = list.findIndex(m => A.strength(m) >= A.MIN[level])
+  if (code && start >= 0 && list[start].id !== codeId) { const c = list.findIndex(m => m.id === codeId); if (c >= 0 && A.strength(list[c]) >= A.MIN[level] - 0) start = Math.min(start, c) }
+  if (start < 0) start = Math.max(0, list.length - 1)
+  // Tool work that isn't trivial goes straight to Sonnet when it's on the list: Claude answers aren't re-checked.
+  if (need.tools && level !== 'simple') { const so = list.findIndex(m => m.id === 'claude-sonnet'); if (so > start) start = so }
+  return { list, start, why: why.join('; ') || `${level} task` }
+}
+// May this answer leave the PC for this model? Asks in the chat when settings say so.
+async function cloudAllowed(chat, reply, info, reason, signal) {
+  const mode = getSettings().autoCloud
+  if (mode === 'always' || (mode === 'chat' && chat.cloudOK)) return true
+  if (mode === 'never') return false
+  reply.awaiting = { modelId: info.id, reason, perChat: mode === 'chat', files: (chat.messages[chat.messages.indexOf(reply) - 1]?.files || []).length }
+  saveRun(chat); send('chat:changed', { chatId: chat.id })
+  const choice = await new Promise(res => {
+    approvals.set(reply.id, res)
+    signal.addEventListener('abort', () => res('local'), { once: true })
+  })
+  approvals.delete(reply.id)
+  delete reply.awaiting
+  if (choice === 'chat') chat.cloudOK = true
+  saveRun(chat); send('chat:changed', { chatId: chat.id })
+  return choice === 'once' || choice === 'chat'
+}
+async function autoVerdict(chat, question, answerText, signal) {
+  const id = autoRouterId()
+  if (!id) return { adequate: true }
+  const info = modelInfo(id)
+  const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: A.checkPrompt(userContent(question, { inlineFiles: true }), answerText) }], ctx: 32768, format: A.CHECK_SCHEMA, onText: () => {}, signal })
+  try { return JSON.parse(r.text.trim().replace(/^```(?:json)?|```$/g, '')) } catch { return { adequate: true } }
+}
+async function autoAnswer(chat, reply, ac) {
+  const started = Date.now(), signal = ac.signal
+  const { upto, question } = questionOf(chat, reply)
+  const push = () => send('chat:stream', { chatId: chat.id, msgId: reply.id, text: reply.text, activity: reply.activity, outputs: reply.outputs })
+  const step = t => { reply.activity.push(t); push() }
+  try {
+    const route = await routeFor(chat, question, signal, step)
+    reply.auto.why = route.why
+    let i = route.start, reason = route.why
+    while (i < route.list.length && !signal.aborted) {
+      const info = route.list[i]
+      if (info.kind !== 'ollama' && !(await cloudAllowed(chat, reply, info, reason, signal))) { reply.auto.keptLocal = true; break }
+      if (signal.aborted) break
+      Object.assign(reply, { modelId: info.id, text: '', failed: false, error: undefined, activity: [], outputs: [], cost: undefined })
+      reply.auto.picked = info.id
+      saveRun(chat); send('chat:changed', { chatId: chat.id })
+      const claudeTried = reply.auto.steps.some(x => modelInfo(x.modelId).kind === 'claude')
+      // Each model but the last gets a time limit; past it, Auto moves on.
+      const mins = +getSettings().autoMinutes || 0, lastLevel = i === route.list.length - 1
+      const attempt = new AbortController(), onStop = () => attempt.abort()
+      signal.addEventListener('abort', onStop, { once: true })
+      let timedOut = false
+      const timer = mins > 0 && !lastLevel ? setTimeout(() => { timedOut = true; attempt.abort() }, mins * 60_000) : null
+      let r, err
+      try { r = await runSlot(chat, reply, info, upto, attempt.signal, { useSession: !claudeTried }) } catch (e) { err = e } finally { clearTimeout(timer); signal.removeEventListener('abort', onStop) }
+      if (signal.aborted) { reply.stopped = true; break }
+      if (timedOut) err = new Error(`No answer after ${mins} minute${mins === 1 ? '' : 's'}`)
+      if (err || !r?.text?.trim() || r.aborted) {
+        reason = `${info.label} couldn't answer: ${err?.message || 'it returned nothing'}`
+        reply.auto.steps.push({ modelId: info.id, outcome: 'failed', note: err?.message || 'Empty answer' })
+        i++; continue
+      }
+      finishSlot(reply, r, started)
+      const last = i === route.list.length - 1
+      if (!getSettings().autoCheck || last || info.kind === 'claude') break
+      step(`Checking ${info.label}'s answer`)
+      const v = await autoVerdict(chat, question, reply.text, signal)
+      if (signal.aborted) break
+      if (v.adequate !== false) { reply.auto.checked = true; break }
+      reason = `${info.label}'s answer fell short: ${v.problem || 'the check failed it'}`
+      reply.auto.steps.push({ modelId: info.id, outcome: 'fell short', note: v.problem || '', text: reply.text, outputs: reply.outputs })
+      i++
+    }
+    if (reply.auto.keptLocal || (!reply.text && !reply.stopped)) {
+      const best = [...reply.auto.steps].reverse().find(x => x.text)
+      if (best) {
+        reply.auto.steps = reply.auto.steps.filter(x => x !== best)
+        Object.assign(reply, { modelId: best.modelId, text: best.text, outputs: best.outputs || [], failed: false })
+        reply.auto.note = reply.auto.keptLocal ? `Kept on this PC. The check said: ${best.note}` : `No stronger model could answer. The check said: ${best.note}`
+      } else if (!reply.text) {
+        failSlot(reply, new Error(reply.auto.keptLocal
+          ? `Kept on this PC, but no local model can do this (${reason}). Allow sending it, or pick a model yourself.`
+          : `No model in the Auto list could answer. Last problem: ${reason}`))
+      }
+    }
+  } catch (e) { if (!signal.aborted) failSlot(reply, e); else reply.stopped = true } finally {
+    delete reply.awaiting
+    reply.stronger = nextStronger(chat, reply)
+    reply.pending = false
+    reply.seconds = Math.round((Date.now() - started) / 1000)
+    running.delete(chat.id)
+    saveRun(chat)
+    send('chat:changed', { chatId: chat.id })
+  }
+}
+// The next model up from an answer's model, for the "Try a stronger model" button. Opus sits above Auto's ceiling.
+function nextStronger(chat, reply) {
+  if (reply.role !== 'assistant' || reply.modelId === 'auto') return null
+  const { question } = questionOf(chat, reply)
+  if (!question || question.role !== 'user') return null
+  const need = A.needsOf(question, MAX_FILE_CHARS)
+  if (need.scriptSkill) need.tools = true
+  const cur = modelInfo(reply.modelId)
+  const ids = [...new Set([...getSettings().autoLadder, 'claude-sonnet', 'claude-opus'])]
+  const list = ids.map(modelInfo).filter(m => A.eligible(m, need) && !(need.tools && m.kind !== 'claude'))
+  const at = list.findIndex(m => m.id === cur.id)
+  const next = at >= 0 ? list[at + 1] : list.find(m => A.strength(m) > A.strength(cur) || (cur.kind === 'claude' && m.id === 'claude-opus' && cur.id !== 'claude-opus'))
+  return next && next.id !== cur.id ? next.id : null
+}
+// Rerun the last answer with the next model up. The old answer stays visible as an earlier attempt.
+async function tryStronger({ chatId, msgId: id }) {
+  const chat = loadChat(chatId)
+  if (running.has(chatId)) throw new Error('This chat is still answering')
+  await models()
+  const reply = chat?.messages.at(-1)
+  if (!reply || reply.id !== id) throw new Error('Only the last answer can be retried with a stronger model.')
+  const target = reply.stronger || nextStronger(chat, reply)
+  if (!target) throw new Error('There is no stronger model for this answer.')
+  reply.auto = reply.auto || { steps: [] }
+  reply.auto.steps.push({ modelId: reply.modelId, outcome: 'replaced', note: 'You asked for a stronger model', text: reply.text, outputs: reply.outputs })
+  delete reply.auto.note
+  const prevClaude = modelInfo(reply.modelId).kind === 'claude'
+  Object.assign(reply, { modelId: target, text: '', failed: false, error: undefined, activity: [], outputs: [], cost: undefined, stopped: false, pending: true, stronger: null })
+  reply.auto.picked = target
+  saveChat(chat)
+  const ac = new AbortController(); running.set(chatId, ac)
+  send('chat:changed', { chatId })
+  void answer(chat, reply, modelInfo(target), ac, { useSession: !prevClaude })
 }
 
 // The comparison and check model: any model, run read-only with no chat history.
@@ -437,7 +787,7 @@ async function checkAnswer({ chatId, msgId: id }) {
 
 // ---------- export ----------
 function chatMarkdown(chat, onlyId) {
-  const label = m => (m.role === 'check' ? 'Claude check' : modelInfo(m.modelId).label)
+  const label = m => (m.role === 'check' ? `Check by ${modelInfo(m.modelId).label}` : modelInfo(m.modelId).label)
   if (onlyId) {
     const one = chat.messages.flatMap(m => [m, ...(m.answers || []), ...(m.compare ? [m.compare] : [])]).find(x => x.id === onlyId)
     if (one) return `${one.text}\n`
@@ -450,7 +800,7 @@ function chatMarkdown(chat, onlyId) {
       out.push('')
     } else if (m.role === 'quorum') {
       for (const a of m.answers) out.push(`## ${label(a)}`, '', a.failed ? `_Failed: ${a.error}_` : a.text, '')
-      if (m.compare?.text) out.push('## Comparison (Claude)', '', m.compare.text, '')
+      if (m.compare?.text) out.push(`## Comparison (${modelInfo(m.compare.modelId).label})`, '', m.compare.text, '')
     } else if (!m.failed) {
       out.push(`**${label(m)}:**`, '', m.text, '')
     }
@@ -547,7 +897,7 @@ app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(
 app.whenReady().then(() => {
   const handle = (ch, fn) => ipcMain.handle(ch, (_e, arg) => fn(arg))
   const existing = p => typeof p === 'string' && path.isAbsolute(p) && fs.existsSync(p)
-  handle('models:list', async opts => (await models(opts || {})).filter(m => opts?.includeHidden || !m.hidden))
+  handle('models:list', async opts => [...(opts?.noAuto ? [] : [AUTO]), ...(await models(opts || {})).filter(m => opts?.includeHidden || !m.hidden)])
   handle('settings:get', () => ({ ...getSettings(), resolvedTheme: themeOf(getSettings()) }))
   handle('settings:set', patch => { const s = setSettings(patch); if ('theme' in patch) applyTheme(); return { ...s, resolvedTheme: themeOf(s) } })
   handle('projects:list', () => getProjects())
@@ -571,7 +921,7 @@ app.whenReady().then(() => {
   handle('chat:delete', id => { running.get(id)?.abort(); fs.rmSync(chatFile(id), { force: true }); return true })
   handle('chat:update', ({ id, patch }) => {
     const c = loadChat(id); if (!c) return null
-    for (const k of ['title', 'pinned', 'modelId', 'cwd', 'permission', 'instructions', 'projectId']) if (k in patch) c[k] = patch[k]
+    for (const k of ['title', 'pinned', 'modelId', 'cwd', 'permission', 'instructions', 'projectId', 'cloudOK']) if (k in patch) c[k] = patch[k]
     if ('cwd' in patch || 'projectId' in patch) { c.claudeSessionId = null; c.claudeSyncedCount = 0 } // a new folder means a new Claude session
     saveChat(c)
     c.cost = chatCost(c); c.effective = effective(c); c.isRunning = running.has(id)
@@ -579,13 +929,23 @@ app.whenReady().then(() => {
   })
   handle('chat:send', arg => sendMessage(arg))
   handle('chat:stop', id => { running.get(id)?.abort(); return true })
+  handle('chat:stronger', arg => { void tryStronger(arg).catch(e => send('app:error', e.message)); return true })
+  handle('auto:approve', ({ msgId: id, choice }) => { approvals.get(id)?.(choice); return true })
   handle('chat:check', arg => { void checkAnswer(arg).catch(e => send('app:error', e.message)); return true })
   handle('chat:compare', arg => { void compareQuorum(arg).catch(e => send('app:error', e.message)); return true })
   handle('chat:export', arg => exportChat(arg))
   handle('usage:summary', async () => { await models(); return usageSummary() })
   handle('skills:list', () => B.listSkills())
+  handle('deck:info', () => { const s = getSettings(); return { ...S.status(s), templates: S.listTemplates(), arcs: S.listArcs(s) } })
+  handle('deck:addTemplate', async ({ file, name }) => S.addTemplate(getSettings(), file, name))
+  handle('deck:build', arg => buildDeck(arg).catch(e => { send('app:error', e.message); return false }))
+  handle('deck:review', arg => reviewDeck(arg).catch(e => { send('app:error', e.message); return false }))
+  handle('dialog:pickTemplate', async () => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Slide templates', extensions: ['pptx', 'potx', 'potm'] }] })
+    return r.canceled ? null : r.filePaths[0]
+  })
   handle('connectors:list', fresh => B.listConnectors(getSettings().defaultCwd, !!fresh))
-  handle('settings:defaults', () => ({ compareRules: B.COMPARE_RULES, checkRules: B.CHECK_RULES, starters: DEFAULT_SETTINGS.starters, permissionLevels: DEFAULT_SETTINGS.permissionLevels }))
+  handle('settings:defaults', () => ({ compareRules: B.COMPARE_RULES, checkRules: B.CHECK_RULES, starters: DEFAULT_SETTINGS.starters, permissionLevels: DEFAULT_SETTINGS.permissionLevels, autoLadder: DEFAULT_SETTINGS.autoLadder }))
   handle('ollama:pull', name => {
     if (pulls.has(name)) return true
     const ac = new AbortController(); pulls.set(name, ac)
