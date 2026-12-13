@@ -11,6 +11,7 @@ Claude runs through Claude Code, so your skills, plugins, `CLAUDE.md` and connec
 - **Chats and projects.** Each project can have its own folder, default model, permission level and instructions, and any chat can override them.
 - **Ask the quorum.** Send one message to several models, see the answers side by side, then have a model of your choice list where they agree, where they disagree and which claims to verify.
 - **Check.** Have a second model check an answer against your question and files.
+- **Folder access for every model.** Local models (except Phi-4), and optionally Gemini and ChatGPT, can read, search and edit files in the chat's folder and run allowed commands, under the same permission levels as Claude.
 - **Local model management.** Download and remove Ollama models, rename or hide them, set context size and thinking, and pick skills a local model always follows.
 - **Files and images.** Attach documents and images, see the files Claude writes, and export a chat or a single answer to Markdown or Word.
 - **Customizable.** Write your own permission levels (which commands Claude may run), choose which connectors it may use, edit the comparison and check instructions, and set your start-screen cards and saved prompts. Settings has a search box.

@@ -147,7 +147,11 @@
           <div class="model-list" id="localList"></div>
         </section>
         <section data-pane="permissions">
-          <p class="muted small-print">What Claude may do without asking. Every level can read, search and edit files in the chat's folder and use skills, the web and your allowed connectors. Add the commands a level may run, such as node, python, Rscript or git. Commands not listed stay blocked.</p>
+          <p class="muted small-print">What Claude, and other models you allow below, may do without asking. Every level can read, search and edit files in the chat's folder and use skills, the web and your allowed connectors. Add the commands a level may run, such as node, python, Rscript or git. Commands not listed stay blocked.</p>
+          <div class="field"><span>Other models and your files</span>
+            <label class="check-row"><input type="checkbox" id="faLocal"> Local models can work in the chat's folder, at the same level as Claude. Files stay on this PC. (Phi-4 can't use tools, so it only sees attachments.)</label>
+            <label class="check-row"><input type="checkbox" id="faCloud"> Gemini and ChatGPT can work in the chat's folder. Whatever they open goes to Google or OpenAI. Gemini edits files at every level and runs commands only at "allow everything"; ChatGPT can't limit commands by name, so it only reads unless the level allows commands.</label>
+          </div>
           <div id="levelList" class="model-list"></div>
           <div class="row add-row"><button class="btn" id="addLevel">+ Add your own level</button><button class="btn quiet-btn" id="resetLevels">Reset to the defaults</button></div>
         </section>

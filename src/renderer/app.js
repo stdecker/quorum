@@ -35,8 +35,8 @@ const KIND_COLOR = { auto: 'linear-gradient(135deg, var(--c-local), var(--c-clau
 const KIND_NOTE = { auto: 'Auto: starts on this PC and moves up only when needed. You approve before anything leaves this PC (Settings > Auto model).',
   claude: 'Uses your Claude plan. Your skills, plugins, CLAUDE.md and allowed connectors are on.',
   ollama: 'Free. Runs on this computer and nothing leaves it.',
-  gemini: 'Sent to Google through your Gemini account. Read-only, no Claude credits.',
-  codex: 'Sent to OpenAI through your ChatGPT account. Read-only, no Claude credits.',
+  gemini: 'Sent to Google through your Gemini account. No Claude credits.',
+  codex: 'Sent to OpenAI through your ChatGPT account. No Claude credits.',
 }
 // Permission levels come from Settings > Permissions as [id, label, description].
 const perms = () => (state.settings.permissionLevels || []).map(l => [l.id, l.label, l.description || ''])
@@ -191,6 +191,11 @@ let editingProject = null, moveAfterSave = null
 function fillPermSelect(sel, inheritLabel) {
   sel.innerHTML = (inheritLabel ? `<option value="">${esc(inheritLabel)}</option>` : '') + perms().map(([v, l, d]) => `<option value="${v}">${l}: ${esc(d)}</option>`).join('')
 }
+// Whether a model works in the chat's folder (matches the main process).
+function usesFolder(m) {
+  const fa = state.settings.fileAccess || {}
+  return ['claude', 'auto'].includes(m.kind) || (m.kind === 'ollama' && m.tools && fa.local) || (['gemini', 'codex'].includes(m.kind) && fa.cloud)
+}
 const realModels = () => state.models.filter(m => m.kind !== 'auto')
 function fillModelSelect(sel, inheritLabel, noAuto = false) {
   sel.innerHTML = (inheritLabel ? `<option value="">${esc(inheritLabel)}</option>` : '') + (noAuto ? realModels() : state.models).map(m => `<option value="${m.id}">${esc(m.label)}</option>`).join('')
@@ -253,12 +258,12 @@ function renderHeader() {
   const p = state.chat ? projectById(state.chat.projectId) : projectById(state.newProjectId)
   const badge = $('#projectBadge'); badge.classList.toggle('hidden', !p); badge.textContent = p?.name || ''
   badge.onclick = () => p && openProject(p)
-  const claude = state.quorumOn ? state.quorumSel.some(id => modelById(id).kind === 'claude') : ['claude', 'auto'].includes(modelById(state.modelId).kind)
+  const claude = state.quorumOn ? state.quorumSel.some(id => usesFolder(modelById(id))) : usesFolder(modelById(state.modelId))
   $('#folderChip').classList.toggle('hidden', !claude)
   $('#permChip').classList.toggle('hidden', !claude)
   const cwd = eff.cwd || ''
   $('#folderName').textContent = baseName(cwd) || cwd
-  $('#folderChip').title = `Claude works in: ${cwd}\nClick to change for this chat`
+  $('#folderChip').title = `Models work in: ${cwd}\nClick to change for this chat`
   $('#permName').textContent = permLabel(eff.permission)
   $('#permChip').classList.toggle('warn', eff.permission === 'full')
   $('#permChip').title = `${perms().find(x => x[0] === eff.permission)?.[2] || ''}\nClick to change for this chat`
@@ -967,6 +972,8 @@ async function renderSlidesSettings() {
 
 // ---------- permission levels ----------
 function renderLevels() {
+  $('#faLocal').checked = state.settings.fileAccess?.local !== false
+  $('#faCloud').checked = !!state.settings.fileAccess?.cloud
   const box = $('#levelList'); box.innerHTML = ''
   const levels = state.settings.permissionLevels || []
   const save = () => saveSetting({ permissionLevels: levels })
@@ -1193,6 +1200,8 @@ function wire() {
   $('#setAutoRouter').onchange = e => saveSetting({ autoRouter: e.target.value })
   $('#setAutoCode').onchange = e => saveSetting({ autoCodeModel: e.target.value })
   $('#setAutoCloud').onchange = e => saveSetting({ autoCloud: e.target.value })
+  $('#faLocal').onchange = e => saveSetting({ fileAccess: { ...state.settings.fileAccess, local: e.target.checked } }).then(renderHeader)
+  $('#faCloud').onchange = e => saveSetting({ fileAccess: { ...state.settings.fileAccess, cloud: e.target.checked } }).then(renderHeader)
   $('#setAutoCheck').onchange = e => saveSetting({ autoCheck: e.target.checked })
   $('#setAutoMinutes').onchange = e => saveSetting({ autoMinutes: Math.max(0, +e.target.value || 0) })
   $('#setCompareRules').onchange = e => saveSetting({ compareRules: e.target.value })

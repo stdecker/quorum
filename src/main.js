@@ -40,6 +40,8 @@ const DEFAULT_SETTINGS = {
   autoLadder: ['ollama:gemma4:e4b', 'ollama:gemma4-26b-32k', 'gemini', 'chatgpt', 'claude-haiku', 'claude-sonnet'],
   autoRouter: 'ollama:gemma4-26b-32k', autoCodeModel: 'ollama:devstral-small-2:24b', autoCheck: true,
   autoCloud: 'chat', // always | chat (ask once per chat) | ask (every time) | never
+  // Let other models use the chat's folder, under the chat's permission level (Claude always can).
+  fileAccess: { local: true, cloud: false },
   autoMinutes: 3, // move on when a model hasn't finished in this time (0 = no limit; the last model on the list has none)
   defaultCwd: path.join(os.homedir(), 'Documents'),
   permission: 'safe',
@@ -82,6 +84,7 @@ function getSettings() {
   if (!s.autoIntroduced) { s.defaultModel = 'auto'; s.autoIntroduced = true; try { writeJson(SETTINGS(), s) } catch {} }
   s.defaultModel = B.resolveModelId(s.defaultModel)
   if (!Array.isArray(s.autoLadder) || !s.autoLadder.length) s.autoLadder = DEFAULT_SETTINGS.autoLadder
+  s.fileAccess = { ...DEFAULT_SETTINGS.fileAccess, ...(s.fileAccess || {}) }
   s.quorumModels = s.quorumModels.map(B.resolveModelId)
   if (!Array.isArray(s.permissionLevels) || !s.permissionLevels.length) s.permissionLevels = DEFAULT_SETTINGS.permissionLevels
   if (!s.compareRules?.trim()) s.compareRules = B.COMPARE_RULES
@@ -230,6 +233,7 @@ function quorumText(m) {
 function assistantText(m) { return m.role === 'quorum' ? quorumText(m) : m.text }
 const S = require('./slides')
 const A = require('./auto')
+const T = require('./localtools')
 const isTurn = m => (m.role === 'user' || m.role === 'assistant' || m.role === 'quorum') && !m.failed
 
 function historyTurns(chat, uptoIndex, { vision }) {
@@ -255,6 +259,13 @@ function claudePrompt(chat, uptoIndex, { useSession }) {
   return `Earlier in this chat (some answers came from other models in my Quorum app):\n\n${context}\n\n---\n\n${skilled}`
 }
 
+// Whether a model works in the chat's folder (Claude always does).
+function usesFolder(info, eff = null) {
+  const fa = getSettings().fileAccess
+  const ok = info.kind === 'claude' || (info.kind === 'ollama' && info.tools && fa.local) || (['gemini', 'codex'].includes(info.kind) && fa.cloud)
+  return ok && (!eff || (eff.cwd && fs.existsSync(eff.cwd)))
+}
+
 // Run one model into one answer slot. Used for normal answers and for each quorum answer.
 async function runSlot(chat, slot, info, upto, signal, { useSession }) {
   const eff = effective(chat)
@@ -275,8 +286,11 @@ async function runSlot(chat, slot, info, upto, signal, { useSession }) {
     const big = (question.files || []).find(f => !f.image && f.chars > MAX_FILE_CHARS)
     if (big) throw new Error(`${big.name} is ${big.chars.toLocaleString()} characters, too long for ${info.label}. Use a Claude model for long files.`)
     const skills = [...new Set([...(info.skills || []), ...(question.skill ? [question.skill] : [])])]
-    const system = [eff.instructions, ...skills.map(B.skillText)].filter(Boolean).join('\n\n')
-    return B.runOllama({ model: info.model, turns: historyTurns(chat, upto, { vision: info.vision }), system, ctx: info.ctx, think: info.think, onText, signal })
+    const tools = usesFolder(info, eff) ? T.makeTools({ root: eff.cwd, level: levelOf(eff.permission), readDoc: extractText, onFile, signal }) : null
+    const canRun = tools?.defs.some(d => d.function.name === 'run_command')
+    const folderNote = tools && `You can work with files in the folder ${eff.cwd} using your tools (list, read, search and edit files${canRun ? ', and run allowed commands' : ''}). When the request is about a program, project or files there, look at them with the tools before answering instead of guessing. Paths are relative to that folder.${canRun ? '' : ' You cannot run commands or scripts at this chat\'s permission level; if a step needs one, say so in your answer instead of trying.'}`
+    const system = [eff.instructions, folderNote, ...skills.map(B.skillText)].filter(Boolean).join('\n\n')
+    return B.runOllama({ model: info.model, turns: historyTurns(chat, upto, { vision: info.vision }), system, ctx: info.ctx, think: info.think, tools, onText, onActivity, signal })
   }
   if (info.kind === 'claude') {
     const r = await B.runClaude({ model: info.model, prompt: claudePrompt(chat, upto, { useSession }), sessionId: useSession ? chat.claudeSessionId : null,
@@ -287,6 +301,7 @@ async function runSlot(chat, slot, info, upto, signal, { useSession }) {
   const turns = historyTurns(chat, upto, { vision: false })
   if (question.skill) turns[turns.length - 1].content = `Use the ${question.skill} skill.\n\n${turns.at(-1).content}`
   return B.runCli({ kind: info.kind, turns, system: eff.instructions, images: info.kind === 'codex' ? images.map(f => f.path) : [],
+    ...(usesFolder(info, eff) ? { folder: eff.cwd, level: levelOf(eff.permission) } : {}),
     onText, signal, userData: USER() })
 }
 
@@ -551,8 +566,9 @@ async function routeFor(chat, question, signal, onStep) {
   const s = getSettings()
   const need = A.needsOf(question, MAX_FILE_CHARS)
   const why = []
-  if (need.scriptSkill) { need.tools = true; why.push(`the ${question.skill} skill runs scripts, which needs Claude`) }
-  else if (A.pointsAtLocalFiles(question)) { need.tools = true; why.push('it refers to files on this computer that aren\'t attached, and only Claude can open them') }
+  need.toolOK = m => usesFolder(m)
+  if (need.scriptSkill) { need.tools = true; need.toolOK = m => m.kind === 'claude'; why.push(`the ${question.skill} skill runs scripts, which needs Claude`) }
+  else if (A.pointsAtLocalFiles(question)) { need.tools = true; why.push('it refers to files in the chat\'s folder that aren\'t attached') }
   if (need.long) why.push('an attached file is too long for the local models')
   if (need.images) why.push('it has images, so only models that read images')
   let level = 'moderate', code = false
@@ -566,7 +582,7 @@ async function routeFor(chat, question, signal, onStep) {
       const v = JSON.parse(r.text.trim().replace(/^```(?:json)?|```$/g, ''))
       if (A.MIN[v.level]) level = v.level
       code = !!v.code
-      if (v.tools) { need.tools = true; why.unshift(v.why ? `${v.why}; needs tools only Claude has` : 'needs tools only Claude has') }
+      if (v.tools) { need.tools = true; why.unshift(v.why ? `${v.why}; needs to work with files` : 'needs to work with files') }
       else if (v.why) why.unshift(`${v.why} (${level})`)
     } catch (e) { if (signal.aborted) throw e; why.push('the router model didn\'t answer, so starting at a strong local model') }
   }
@@ -578,11 +594,12 @@ async function routeFor(chat, question, signal, onStep) {
   }
   let list = ids.map(modelInfo).filter(m => A.eligible(m, need))
   if (need.tools && !list.length) list = [modelInfo('claude-sonnet')]
-  let start = list.findIndex(m => A.strength(m) >= A.MIN[level])
+  // File work needs at least a strong local model.
+  let start = list.findIndex(m => A.strength(m) >= Math.max(A.MIN[level], need.tools ? 2 : 1))
   if (code && start >= 0 && list[start].id !== codeId) { const c = list.findIndex(m => m.id === codeId); if (c >= 0 && A.strength(list[c]) >= A.MIN[level] - 0) start = Math.min(start, c) }
   if (start < 0) start = Math.max(0, list.length - 1)
   // Tool work that isn't trivial goes straight to Sonnet when it's on the list: Claude answers aren't re-checked.
-  if (need.tools && level !== 'simple') { const so = list.findIndex(m => m.id === 'claude-sonnet'); if (so > start) start = so }
+  if (need.tools && level !== 'simple' && list[start]?.kind === 'claude') { const so = list.findIndex(m => m.id === 'claude-sonnet'); if (so > start) start = so }
   return { list, start, why: why.join('; ') || `${level} task` }
 }
 // May this answer leave the PC for this model? Asks in the chat when settings say so.
@@ -685,10 +702,12 @@ function nextStronger(chat, reply) {
   const { question } = questionOf(chat, reply)
   if (!question || question.role !== 'user') return null
   const need = A.needsOf(question, MAX_FILE_CHARS)
-  if (need.scriptSkill) need.tools = true
+  need.toolOK = m => usesFolder(m)
+  if (need.scriptSkill) { need.tools = true; need.toolOK = m => m.kind === 'claude' }
+  else if (A.pointsAtLocalFiles(question)) need.tools = true
   const cur = modelInfo(reply.modelId)
   const ids = [...new Set([...getSettings().autoLadder, 'claude-sonnet', 'claude-opus'])]
-  const list = ids.map(modelInfo).filter(m => A.eligible(m, need) && !(need.tools && m.kind !== 'claude'))
+  const list = ids.map(modelInfo).filter(m => A.eligible(m, need))
   const at = list.findIndex(m => m.id === cur.id)
   const next = at >= 0 ? list[at + 1] : list.find(m => A.strength(m) > A.strength(cur) || (cur.kind === 'claude' && m.id === 'claude-opus' && cur.id !== 'claude-opus'))
   return next && next.id !== cur.id ? next.id : null

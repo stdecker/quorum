@@ -28,7 +28,7 @@ function needsOf(question, maxChars) {
 
 function eligible(info, need) {
   if (!info || ['missing', 'auto'].includes(info.kind) || info.embedding) return false
-  if (need.tools && info.kind !== 'claude') return false
+  if (need.tools && !(need.toolOK ? need.toolOK(info) : info.kind === 'claude')) return false
   if (need.images && !(info.vision || info.kind === 'codex')) return false
   if (need.long && info.kind === 'ollama') return false
   return true

@@ -16,8 +16,8 @@ const CLOUD_MODELS = [
   { id: 'claude-sonnet', group: 'Claude', label: 'Claude Sonnet', hint: 'Your skills and plugins. Default for most work.', kind: 'claude', model: 'sonnet', vision: true },
   { id: 'claude-opus', group: 'Claude', label: 'Claude Opus', hint: 'Hardest reasoning. Can refuse some biology work.', kind: 'claude', model: 'opus', vision: true },
   { id: 'claude-haiku', group: 'Claude', label: 'Claude Haiku', hint: 'Quick and cheap.', kind: 'claude', model: 'haiku', vision: true },
-  { id: 'gemini', group: 'Other accounts', label: 'Gemini', hint: 'Your Google account. Read-only.', kind: 'gemini' },
-  { id: 'chatgpt', group: 'Other accounts', label: 'ChatGPT (Codex)', hint: 'Your OpenAI account. Read-only.', kind: 'codex' },
+  { id: 'gemini', group: 'Other accounts', label: 'Gemini', hint: 'Your Google account.', kind: 'gemini' },
+  { id: 'chatgpt', group: 'Other accounts', label: 'ChatGPT (Codex)', hint: 'Your OpenAI account.', kind: 'codex' },
 ]
 // Older chats saved these ids before local models were discovered automatically.
 const ALIASES = { 'local-26b': 'ollama:gemma4-26b-32k', 'local-fast': 'ollama:gemma4:e4b' }
@@ -53,7 +53,7 @@ async function ollamaModels({ fresh } = {}) {
       caps = s.capabilities || []
       params = s.details?.parameter_size || params
     } catch {}
-    return { name, size: t.size, params, vision: caps.includes('vision'), thinking: caps.includes('thinking'), embedding: caps.includes('embedding') && !caps.includes('completion'), modified: t.modified_at }
+    return { name, size: t.size, params, vision: caps.includes('vision'), thinking: caps.includes('thinking'), tools: caps.includes('tools'), embedding: caps.includes('embedding') && !caps.includes('completion'), modified: t.modified_at }
   }))
   models.sort((a, b) => a.name.localeCompare(b.name))
   localCache = { at: Date.now(), models }
@@ -69,7 +69,7 @@ async function listModels(localSettings = {}, { includeHidden = false, fresh = f
       label: s.label || prettyLocal(m.name),
       hint: s.hint || LOCAL_HINTS[m.name] || `${m.params || 'Local model'}${m.vision ? ', reads images' : ''}.`,
       // Embedding models can't chat: they stay out of every model list but show in Settings.
-      vision: m.vision, thinking: m.thinking, params: m.params, size: m.size, hidden: !!s.hidden || m.embedding, embedding: m.embedding,
+      vision: m.vision, thinking: m.thinking, tools: m.tools, params: m.params, size: m.size, hidden: !!s.hidden || m.embedding, embedding: m.embedding,
       ctx: s.ctx || 32768, think: !!s.think, skills: s.skills || [],
     }
   }).filter(m => includeHidden || !m.hidden)
@@ -216,7 +216,7 @@ function transcriptOf(turns, system) {
 }
 
 // turns: [{ role, content, images?: [absolute paths] }]
-async function runOllama({ model, turns, system, ctx, think, format, onText, signal }) {
+async function runOllama({ model, turns, system, ctx, think, format, tools, onText, onActivity = () => {}, signal }) {
   const messages = []
   if (system) messages.push({ role: 'system', content: system })
   for (const t of turns) {
@@ -224,44 +224,66 @@ async function runOllama({ model, turns, system, ctx, think, format, onText, sig
     if (t.images?.length) m.images = t.images.map(p => fs.readFileSync(p).toString('base64'))
     messages.push(m)
   }
-  let res
-  try {
-    res = await fetch(`${OLLAMA}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, stream: true, think: !!think, messages, ...(format ? { format } : {}), options: { temperature: 0.2, ...(ctx ? { num_ctx: ctx } : {}) } }),
-      signal,
-    })
-  } catch (e) {
-    if (signal?.aborted) return { text: '', aborted: true }
-    throw new Error('Could not reach Ollama. Is it running? It should be in the system tray.')
-  }
-  if (!res.ok) throw new Error(`Ollama answered ${res.status}: ${(await res.text()).slice(0, 300)}`)
-  const reader = res.body.getReader()
-  const dec = new TextDecoder()
-  let buf = ''
-  let text = ''
-  try {
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buf += dec.decode(value, { stream: true })
-      let nl
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl)
-        buf = buf.slice(nl + 1)
-        if (!line.trim()) continue
-        const o = JSON.parse(line)
-        if (o.error) throw new Error(`Ollama: ${o.error}`)
-        const piece = o.message?.content ?? ''
-        if (piece) { text += piece; onText(text) }
-      }
+  let shown = '' // text from earlier rounds (before tool calls)
+  const seen = new Map() // call signature -> times run
+  let stuck = false
+  for (let round = 0; ; round++) {
+    const toolsNow = tools && round < 15 && !stuck
+    let res
+    try {
+      res = await fetch(`${OLLAMA}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, stream: true, think: !!think, messages, ...(format ? { format } : {}), ...(toolsNow ? { tools: tools.defs } : {}),
+          options: { temperature: 0.2, ...(ctx ? { num_ctx: ctx } : {}) } }),
+        signal,
+      })
+    } catch (e) {
+      if (signal?.aborted) return { text: shown, aborted: true }
+      throw new Error('Could not reach Ollama. Is it running? It should be in the system tray.')
     }
-  } catch (e) {
-    if (signal?.aborted) return { text, aborted: true }
-    throw e
+    if (!res.ok) throw new Error(`Ollama answered ${res.status}: ${(await res.text()).slice(0, 300)}`)
+    const reader = res.body.getReader()
+    const dec = new TextDecoder()
+    let buf = '', text = ''
+    const calls = []
+    try {
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buf += dec.decode(value, { stream: true })
+        let nl
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl)
+          buf = buf.slice(nl + 1)
+          if (!line.trim()) continue
+          const o = JSON.parse(line)
+          if (o.error) throw new Error(`Ollama: ${o.error}`)
+          if (o.message?.tool_calls?.length) calls.push(...o.message.tool_calls)
+          const piece = o.message?.content ?? ''
+          if (piece) { text += piece; onText(shown + text) }
+        }
+      }
+    } catch (e) {
+      if (signal?.aborted) return { text: shown + text, aborted: true }
+      throw e
+    }
+    if (!calls.length || !toolsNow) return { text: shown + text }
+    messages.push({ role: 'assistant', content: text, tool_calls: calls })
+    if (text.trim()) shown += text.trim() + '\n\n'
+    for (const c of calls) {
+      const name = c.function?.name
+      let args = c.function?.arguments || {}
+      if (typeof args === 'string') { try { args = JSON.parse(args) } catch { args = {} } }
+      // Small models can loop on the same call; refuse repeats and make them answer.
+      const sig = name + JSON.stringify(args)
+      const n = (seen.get(sig) || 0) + 1; seen.set(sig, n)
+      if (n >= 3) stuck = true
+      const out = n > 1 ? `You already ran ${name} with these arguments. Don't repeat it. Use what you have, or tell the user what you couldn't do.` : (onActivity(tools.describe(name, args)), await tools.call(name, args))
+      if (signal?.aborted) return { text: shown, aborted: true }
+      messages.push({ role: 'tool', content: out.slice(0, 70_000), tool_name: name })
+    }
   }
-  return { text }
 }
 
 // Claude Code headless: loads CLAUDE.md, skills, plugins and MCP servers like a normal session.
@@ -336,11 +358,17 @@ function agentWorkdir(userData) {
   return dir
 }
 
-async function runCli({ kind, turns, system, images, onText, signal, userData }) {
-  const cwd = agentWorkdir(userData)
+// folder: when set, the CLI works in the chat's folder at the chat's permission level; otherwise read-only in an empty folder.
+async function runCli({ kind, turns, system, images, onText, signal, userData, folder, level }) {
+  const cwd = folder && fs.existsSync(folder) ? folder : agentWorkdir(userData)
+  const open = cwd === folder
+  // Gemini: reads always; edits at every level (like Claude's); any command only at "allow everything".
+  const gMode = !open ? 'plan' : level?.full ? 'yolo' : 'auto_edit'
+  // Codex can't limit commands by name: read-only at levels without commands, its workspace sandbox when commands are allowed.
+  const cMode = !open ? 'read-only' : level?.full ? 'danger-full-access' : level?.commands?.length ? 'workspace-write' : 'read-only'
   const args = kind === 'gemini'
-    ? [path.join(NPM, '@google', 'gemini-cli', 'bundle', 'gemini.js'), '-p', ' ', '--approval-mode', 'plan', '-o', 'text']
-    : [path.join(NPM, '@openai', 'codex', 'bin', 'codex.js'), 'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral',
+    ? [path.join(NPM, '@google', 'gemini-cli', 'bundle', 'gemini.js'), '-p', ' ', '--approval-mode', gMode, '-o', 'text']
+    : [path.join(NPM, '@openai', 'codex', 'bin', 'codex.js'), 'exec', '--sandbox', cMode, '-C', cwd, '--skip-git-repo-check', '--ephemeral',
        ...(images || []).flatMap(p => ['-i', p])]
   let text = ''
   const r = await runProcess('node', args, {
