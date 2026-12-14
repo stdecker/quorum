@@ -11,7 +11,7 @@ const BUILTIN_WORKFLOWS = Object.freeze([
       {
         name: 'Inspect Document Template',
         type: 'template_inspect',
-        agent: 'document-specialist',
+        agent: 'clinical-development',
         confirmFields: true,
         outputKey: 'template_info',
       },
@@ -35,7 +35,7 @@ const BUILTIN_WORKFLOWS = Object.freeze([
       {
         name: 'Populate Word Template (Deterministic)',
         type: 'template_populate',
-        agent: 'document-specialist',
+        agent: 'clinical-development',
         valuesFromOutput: 'draft',
         allowPartial: true,
         outputKey: 'populated_document',
@@ -69,7 +69,7 @@ const BUILTIN_WORKFLOWS = Object.freeze([
       },
       {
         name: 'Write & Run Reproducible Python Analysis',
-        agent: 'scientific-programmer',
+        agent: 'biostatistician',
         model: 'auto',
         permission: 'figures',
         prompt: 'Write a clean, reproducible Python script in the working folder and execute it with run_scientific_script to compute all statistics, power/simulation results, and 300-dpi figures.\n\nApproved plan: {{sap_plan}}\nInvestigator feedback: {{sap_feedback}}\n\nRules: Every numerical result you report MUST come from actual script execution output, never mental calculation. Save outputs inside the working folder.',
@@ -77,7 +77,7 @@ const BUILTIN_WORKFLOWS = Object.freeze([
       },
       {
         name: 'Independent Verification of Computed Results',
-        agent: 'quality-reviewer',
+        agent: 'scientific-reviewer',
         model: 'auto',
         prompt: 'Independently check the analysis summary against the executed script and output files in the working folder. Confirm that every reported statistic, p-value, sample size, and figure matches actual computed outputs and note any violated assumptions or limitations.\n\nAnalysis report:\n{{analysis_results}}',
         outputKey: 'verification_report',
@@ -103,7 +103,7 @@ const BUILTIN_WORKFLOWS = Object.freeze([
       },
       {
         name: 'Apply Formatting-Preserving Word Edits',
-        agent: 'document-specialist',
+        agent: 'educator',
         model: 'auto',
         prompt: 'Apply the approved syllabus revisions to the Word .docx file using edit_word_document (and edit_word_structure if structural insertions were approved). Preserve existing styles and formatting, and report the verified backup path and every applied change.\n\nProposed plan: {{revision_plan}}\nInstructor feedback: {{syllabus_feedback}}',
         outputKey: 'revision_result',

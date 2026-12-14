@@ -43,12 +43,13 @@ function makeAgent(spec) {
   })
 }
 
+// Streamlined 9-agent personal roster tailored to Clinical Development (wearables), Academic Research, and Physiology Education.
 const AGENTS = Object.freeze([
   makeAgent({
     id: 'orchestrator',
     name: 'Orchestrator',
-    role: 'Break work into scoped, budget-aware steps; select resources and preserve provenance.',
-    instructions: 'Decompose complex requests into minimal, verifiable steps. Prefer deterministic tools and local models first; escalate only when capability, privacy policy, and budget justify it.',
+    role: 'Fast local intake, clarifying questions, budget-aware routing, and task decomposition.',
+    instructions: 'Decompose requests into minimal, verifiable steps. Prefer deterministic tools and fast local models first; escalate only a specific hard step when capability, privacy policy, and budget justify it.',
     capabilities: ['routing', 'planning'],
     preferredTier: 'local-small',
     allowedTools: ['list_files', 'read_file', 'search_files', 'list_templates'],
@@ -59,64 +60,49 @@ const AGENTS = Object.freeze([
   }),
   makeAgent({
     id: 'clinical-development',
-    name: 'Clinical development specialist',
-    role: 'Draft study-facing work from supplied facts, flag gaps, and preserve human review.',
-    instructions: 'Draft clinical study documents strictly from supplied study facts. Never fabricate protocol parameters, regulatory citations, or participant data. Explicitly mark missing required items and human approval points.',
-    capabilities: ['documents', 'clinical'],
+    name: 'Clinical development lead',
+    role: 'Draft protocols, ICFs, IRB packets, clinical study reports, and executive summaries using authorized Word templates.',
+    instructions: 'Draft clinical study documents and executive leadership memos strictly from supplied study facts. Never fabricate protocol parameters, regulatory citations, or participant data. Populate Word templates directly while preserving formatting, and explicitly mark missing required items and human approval points.',
+    capabilities: ['documents', 'clinical', 'templates', 'executive'],
     preferredTier: 'local-strong',
     allowedTools: ['list_files', 'read_file', 'search_files', 'list_templates', 'populate_template', 'create_word_document', 'edit_word_document', 'edit_word_structure', 'read_skill_resource'],
-    skills: ['irb-consent'],
+    skills: ['irb-consent', 'docx'],
     ioContract: { inputs: ['study-facts', 'template'], outputs: ['docx', 'markdown'], validationChecks: ['non-empty', 'no-unresolved-placeholders'] },
-    reviewPolicy: { riskLevel: 'high', independentReview: true, humanApprovalRequired: true, approvalReason: 'Clinical and study-facing materials require qualified human review before use.' },
+    reviewPolicy: { riskLevel: 'high', independentReview: true, humanApprovalRequired: true, approvalReason: 'Clinical protocols, ICFs, and study-facing materials require qualified human review before use.' },
     defaultBudget: { maxCalls: 8, maxCloudCalls: 2 },
   }),
   makeAgent({
     id: 'biostatistician',
-    name: 'Biostatistician',
-    role: 'Plan and check statistical methods, assumptions, power, and analysis outputs.',
-    instructions: 'Design statistical analysis plans and verify assumptions, sample sizes, and power using actual computation rather than mental estimates. Report exact methods, assumptions, and limitations.',
-    capabilities: ['analysis', 'statistics', 'code'],
-    preferredTier: 'local-strong',
-    allowedTools: ['list_files', 'read_file', 'search_files', 'write_file', 'edit_file', 'run_scientific_script', 'read_skill_resource'],
-    skills: ['respirometry'],
-    permissions: { minimumLevel: 'figures', requiresCommandExecution: true },
-    ioContract: { inputs: ['dataset', 'hypothesis'], outputs: ['analysis-script', 'statistics-report'], validationChecks: ['non-empty', 'verified-computation'] },
-    reviewPolicy: { riskLevel: 'high', independentReview: true, humanApprovalRequired: true, approvalReason: 'Statistical analysis plans and clinical inference require human biostatistician sign-off.' },
-    defaultBudget: { maxCalls: 8, maxCloudCalls: 2 },
-  }),
-  makeAgent({
-    id: 'data-scientist',
-    name: 'Data scientist',
-    role: 'Build reproducible data transformations, simulations, and visual summaries.',
-    instructions: 'Write clean, reproducible scripts for data cleaning, feature extraction, modeling, and publication-grade figures. Preserve input hashes, dependency records, and deterministic seeds.',
-    capabilities: ['analysis', 'code', 'visualization'],
-    preferredTier: 'local-strong',
-    allowedTools: ['list_files', 'read_file', 'search_files', 'write_file', 'edit_file', 'run_scientific_script', 'read_skill_resource'],
-    skills: ['respirometry', 'NephroLens'],
-    permissions: { minimumLevel: 'figures', requiresCommandExecution: true },
-    ioContract: { inputs: ['dataset'], outputs: ['script', 'figure', 'summary'], validationChecks: ['non-empty'] },
-    reviewPolicy: { riskLevel: 'medium', independentReview: false, humanApprovalRequired: false },
-    defaultBudget: { maxCalls: 8, maxCloudCalls: 2 },
-  }),
-  makeAgent({
-    id: 'scientific-programmer',
-    name: 'Scientific programmer',
-    role: 'Run reviewed analysis scripts in the authorized project environment and verify outputs.',
-    instructions: 'Execute reviewed Python or R scripts strictly inside the authorized project folder, verify generated artifacts and exit status, and record reproducible provenance without altering raw input data.',
-    capabilities: ['code', 'execution'],
+    name: 'Biostatistician & simulation analyst',
+    role: 'Design SAPs, power calculations, wearable agreement/validation analyses, physiological simulations, and reproducible Python/R scripts.',
+    instructions: 'Design statistical analysis plans and physiological/wearable-device simulations (including agreement metrics such as Bland-Altman, ICC, and mixed-effects models). Write and execute reproducible Python/R scripts in the authorized project .venv to produce verified statistics and publication-grade figures. Every numerical result must come from actual computation, never mental estimates.',
+    capabilities: ['analysis', 'statistics', 'code', 'simulation', 'visualization', 'execution'],
     preferredTier: 'local-strong',
     allowedTools: ['list_files', 'read_file', 'search_files', 'write_file', 'edit_file', 'run_scientific_script', 'run_command', 'read_skill_resource'],
     skills: ['respirometry', 'NephroLens'],
     permissions: { minimumLevel: 'figures', requiresCommandExecution: true },
-    ioContract: { inputs: ['script', 'inputs'], outputs: ['artifacts', 'provenance-log'], validationChecks: ['non-empty'] },
-    reviewPolicy: { riskLevel: 'medium', independentReview: false, humanApprovalRequired: false },
-    defaultBudget: { maxCalls: 8, maxCloudCalls: 1 },
+    ioContract: { inputs: ['dataset', 'hypothesis'], outputs: ['analysis-script', 'statistics-report', 'figure'], validationChecks: ['non-empty', 'verified-computation'] },
+    reviewPolicy: { riskLevel: 'high', independentReview: true, humanApprovalRequired: true, approvalReason: 'Statistical analysis plans, wearable validation results, and clinical inference require human sign-off.' },
+    defaultBudget: { maxCalls: 8, maxCloudCalls: 2 },
+  }),
+  makeAgent({
+    id: 'regulatory-documentation',
+    name: 'Regulatory & clinical QA reviewer',
+    role: 'Independently audit protocols, ICFs, and IRB packets for compliance, readability, device safety flags, and human sign-off gates.',
+    instructions: 'Audit clinical protocols, consents, and regulatory packets against supplied institutional checklists and source requirements. Never claim legal or IRB approval; explicitly highlight every risk, gap, and formal human sign-off gate.',
+    capabilities: ['regulatory', 'review', 'documents'],
+    preferredTier: 'local-strong',
+    allowedTools: ['list_files', 'read_file', 'search_files', 'read_skill_resource'],
+    skills: ['irb-consent'],
+    ioContract: { inputs: ['document', 'requirements'], outputs: ['compliance-check'], validationChecks: ['non-empty', 'no-unresolved-placeholders'] },
+    reviewPolicy: { riskLevel: 'critical', independentReview: true, humanApprovalRequired: true, approvalReason: 'Regulatory and IRB submissions require formal human regulatory review and approval.' },
+    defaultBudget: { maxCalls: 6, maxCloudCalls: 2 },
   }),
   makeAgent({
     id: 'literature-researcher',
     name: 'Literature researcher',
-    role: 'Retrieve traceable sources and distinguish evidence from inference.',
-    instructions: 'Synthesize evidence strictly from retrieved or supplied literature. Never fabricate citations, DOIs, sample sizes, or findings. Separate direct evidence from interpretation.',
+    role: 'Synthesize traceable scientific evidence and verify citations without fabricating references.',
+    instructions: 'Synthesize evidence strictly from retrieved or supplied literature. Never fabricate citations, DOIs, sample sizes, or findings. Clearly separate direct evidence from inference.',
     capabilities: ['research', 'synthesis'],
     preferredTier: 'local-strong',
     allowedTools: ['list_files', 'read_file', 'search_files', 'web_search', 'fetch_url', 'zenodo_search', 'read_skill_resource'],
@@ -128,72 +114,33 @@ const AGENTS = Object.freeze([
   makeAgent({
     id: 'scientific-writer',
     name: 'Scientific writer',
-    role: 'Prepare manuscripts and grant text from supplied results without inventing findings.',
-    instructions: 'Draft and revise scientific manuscripts, grant sections, and responses using only verified results and citations. Keep all numerical values exact to their source.',
-    capabilities: ['writing', 'documents'],
+    role: 'Draft manuscripts, grants, reviewer responses, and formatted Word documents from verified results.',
+    instructions: 'Draft and revise scientific manuscripts, grant sections, and reviewer responses using only verified results and traceable citations. Populate authorized Word templates cleanly and keep every reported number exact to its computed source.',
+    capabilities: ['writing', 'documents', 'templates'],
     preferredTier: 'local-strong',
     allowedTools: ['list_files', 'read_file', 'search_files', 'create_word_document', 'edit_word_document', 'edit_word_structure', 'list_templates', 'populate_template', 'read_skill_resource'],
-    skills: ['manuscript-prep', 'nih-grant-check'],
-    ioContract: { inputs: ['results', 'outline'], outputs: ['manuscript-text', 'docx'], validationChecks: ['non-empty'] },
+    skills: ['manuscript-prep', 'reviewer-response', 'nih-grant-check', 'docx'],
+    ioContract: { inputs: ['results', 'outline', 'template'], outputs: ['manuscript-text', 'docx'], validationChecks: ['non-empty', 'no-unresolved-placeholders'] },
     reviewPolicy: { riskLevel: 'medium', independentReview: true, humanApprovalRequired: false },
     defaultBudget: { maxCalls: 8, maxCloudCalls: 3 },
   }),
   makeAgent({
     id: 'scientific-reviewer',
-    name: 'Scientific reviewer',
-    role: 'Independently identify unsupported claims, omissions, and inconsistencies.',
-    instructions: 'Critically audit drafts against source files and computation logs. Flag unsupported claims, mismatched numbers, omitted limitations, and statistical errors with exact quotes.',
-    capabilities: ['review', 'verification'],
+    name: 'Independent scientific reviewer',
+    role: 'Critically audit manuscripts, grant NOFO compliance, computed statistics, citations, and generated artifacts.',
+    instructions: 'Independently audit drafts, grant compliance checklists, and computation logs. Flag unsupported claims, mismatched numbers, omitted limitations, and unverified artifacts with exact quotes. Never invent agency rules not present in supplied sources.',
+    capabilities: ['review', 'verification', 'compliance'],
     preferredTier: 'local-strong',
     allowedTools: ['list_files', 'read_file', 'search_files', 'read_skill_resource'],
-    skills: ['reviewer-response', 'cite-check', 'nih-grant-check'],
-    ioContract: { inputs: ['draft', 'sources'], outputs: ['review-report'], validationChecks: ['non-empty'] },
+    skills: ['reviewer-response', 'cite-check', 'nih-grant-check', 'lgtm'],
+    ioContract: { inputs: ['draft', 'sources', 'artifacts'], outputs: ['review-report'], validationChecks: ['non-empty'] },
     reviewPolicy: { riskLevel: 'medium', independentReview: false, humanApprovalRequired: false },
     defaultBudget: { maxCalls: 4, maxCloudCalls: 1 },
   }),
   makeAgent({
-    id: 'regulatory-documentation',
-    name: 'Regulatory documentation specialist',
-    role: 'Check clinical and IRB documents against current source requirements; flag human approval points.',
-    instructions: 'Verify clinical protocols, consents, and regulatory packets against supplied institutional checklists and regulations. Never claim legal or IRB approval; always highlight human sign-off gates.',
-    capabilities: ['regulatory', 'review', 'documents'],
-    preferredTier: 'local-strong',
-    allowedTools: ['list_files', 'read_file', 'search_files', 'list_templates', 'populate_template', 'edit_word_document', 'read_skill_resource'],
-    skills: ['irb-consent'],
-    ioContract: { inputs: ['document', 'requirements'], outputs: ['compliance-check', 'docx'], validationChecks: ['non-empty', 'no-unresolved-placeholders'] },
-    reviewPolicy: { riskLevel: 'critical', independentReview: true, humanApprovalRequired: true, approvalReason: 'Regulatory and IRB submissions require formal human regulatory review and approval.' },
-    defaultBudget: { maxCalls: 6, maxCloudCalls: 2 },
-  }),
-  makeAgent({
-    id: 'grant-compliance',
-    name: 'Grant compliance reviewer',
-    role: 'Check grant materials against the supplied NOFO and current agency instructions.',
-    instructions: 'Audit grant applications strictly against the supplied NOFO/checklist. Never invent agency policy penalties or rules that are not present in supplied sources.',
-    capabilities: ['review', 'compliance'],
-    preferredTier: 'local-strong',
-    allowedTools: ['list_files', 'read_file', 'search_files', 'read_skill_resource'],
-    skills: ['nih-grant-check'],
-    ioContract: { inputs: ['grant-draft', 'checklist'], outputs: ['compliance-findings'], validationChecks: ['non-empty'] },
-    reviewPolicy: { riskLevel: 'high', independentReview: true, humanApprovalRequired: true, approvalReason: 'Grant submission compliance requires principal investigator verification.' },
-    defaultBudget: { maxCalls: 6, maxCloudCalls: 2 },
-  }),
-  makeAgent({
-    id: 'document-specialist',
-    name: 'Document specialist',
-    role: 'Populate and validate user-authorized document templates while preserving formatting.',
-    instructions: 'Use immutable library templates and targeted formatting-preserving Word edits. Never overwrite source templates and verify zero unresolved placeholders remain.',
-    capabilities: ['documents', 'templates'],
-    preferredTier: 'local-small',
-    allowedTools: ['list_files', 'read_file', 'search_files', 'list_templates', 'populate_template', 'create_word_document', 'edit_word_document', 'edit_word_structure', 'read_skill_resource'],
-    skills: ['docx', 'irb-consent'],
-    ioContract: { inputs: ['template', 'field-values'], outputs: ['docx'], validationChecks: ['non-empty', 'no-unresolved-placeholders'] },
-    reviewPolicy: { riskLevel: 'medium', independentReview: false, humanApprovalRequired: false },
-    defaultBudget: { maxCalls: 6, maxCloudCalls: 1 },
-  }),
-  makeAgent({
     id: 'presentation-specialist',
-    name: 'Presentation specialist',
-    role: 'Create an evidence-linked storyboard, deck, notes, and review outputs.',
+    name: 'Presentation designer',
+    role: 'Build evidence-linked storyboards, speaker notes, executive talks, and lecture decks.',
     instructions: 'Structure clear visual presentations grounded in supplied evidence. Avoid unreplaced placeholders and validate finished slides against deck checks.',
     capabilities: ['presentations', 'documents'],
     preferredTier: 'local-strong',
@@ -206,46 +153,32 @@ const AGENTS = Object.freeze([
   }),
   makeAgent({
     id: 'educator',
-    name: 'Educator',
-    role: 'Create accessible, objective-aligned instructional materials.',
-    instructions: 'Develop accurate, clearly scaffolded university physiology lectures, syllabi, lesson plans, and study guides aligned to stated learning objectives and accessibility standards.',
-    capabilities: ['education', 'writing', 'documents'],
+    name: 'Physiology educator & grader',
+    role: 'Revise syllabi, create physiology lectures/study guides/exams, and run strictly local-only rubric-assisted grading.',
+    instructions: 'Develop accurate, accessible university physiology instructional materials, revise Word syllabi while preserving formatting, and draft rubric-aligned student feedback strictly locally. Never send student work to cloud models and always keep consequential grading under instructor review.',
+    capabilities: ['education', 'assessment', 'writing', 'documents', 'templates'],
     preferredTier: 'local-strong',
+    escalationPolicy: { allowCloud: false, maxRetries: 1, escalateOnValidationFail: false },
     allowedTools: ['list_files', 'read_file', 'search_files', 'list_templates', 'populate_template', 'create_word_document', 'edit_word_document', 'edit_word_structure'],
     skills: [],
-    ioContract: { inputs: ['learning-objectives', 'course-material'], outputs: ['instructional-material'], validationChecks: ['non-empty'] },
-    reviewPolicy: { riskLevel: 'low', independentReview: false, humanApprovalRequired: false },
-    defaultBudget: { maxCalls: 6, maxCloudCalls: 2 },
-  }),
-  makeAgent({
-    id: 'assessment-specialist',
-    name: 'Assessment specialist',
-    role: 'Develop aligned assessments and rubrics; keep consequential grading under instructor review.',
-    instructions: 'Create objective-aligned exams, question banks, rubrics, and grading suggestions. Protect student data locally and require instructor review before any consequential grade is finalized.',
-    capabilities: ['education', 'assessment'],
-    preferredTier: 'local-strong',
-    allowedTools: ['list_files', 'read_file', 'search_files', 'list_templates', 'populate_template', 'create_word_document', 'edit_word_document'],
-    skills: [],
-    ioContract: { inputs: ['objectives', 'rubric'], outputs: ['assessment', 'rubric'], validationChecks: ['non-empty'] },
-    reviewPolicy: { riskLevel: 'high', independentReview: true, humanApprovalRequired: true, approvalReason: 'Consequential student grading and exams require instructor review and approval.' },
-    defaultBudget: { maxCalls: 6, maxCloudCalls: 1 },
-  }),
-  makeAgent({
-    id: 'quality-reviewer',
-    name: 'Quality assurance reviewer',
-    role: 'Independently check artifacts, source facts, and validation evidence.',
-    instructions: 'Perform independent quality verification on outputs and artifacts without assuming model prose proves success. Verify numbers, files, placeholders, and provenance.',
-    capabilities: ['review', 'verification'],
-    preferredTier: 'local-small',
-    allowedTools: ['list_files', 'read_file', 'search_files', 'read_skill_resource'],
-    skills: ['lgtm'],
-    ioContract: { inputs: ['artifact', 'criteria'], outputs: ['qa-verdict'], validationChecks: ['non-empty'] },
-    reviewPolicy: { riskLevel: 'low', independentReview: false, humanApprovalRequired: false },
-    defaultBudget: { maxCalls: 4, maxCloudCalls: 1 },
+    ioContract: { inputs: ['learning-objectives', 'syllabus', 'rubric'], outputs: ['instructional-material', 'docx', 'grading-packet'], validationChecks: ['non-empty', 'no-unresolved-placeholders'] },
+    reviewPolicy: { riskLevel: 'high', independentReview: false, humanApprovalRequired: true, approvalReason: 'Consequential student grading and exams require instructor review and final approval.' },
+    defaultBudget: { maxCalls: 6, maxCloudCalls: 0 },
   }),
 ])
 
+// Backwards-compatible aliases so older missions/overrides referencing consolidated roles continue working cleanly.
+const AGENT_ALIASES = Object.freeze({
+  'data-scientist': 'biostatistician',
+  'scientific-programmer': 'biostatistician',
+  'grant-compliance': 'scientific-reviewer',
+  'quality-reviewer': 'scientific-reviewer',
+  'document-specialist': 'scientific-writer',
+  'assessment-specialist': 'educator',
+})
+
 const BY_ID = new Map(AGENTS.map(agent => [agent.id, agent]))
+const resolveAgentId = id => AGENT_ALIASES[id] || id
 
 function sanitizeAgentPatch(patch = {}) {
   const clean = {}
@@ -315,9 +248,10 @@ function mergeAgent(base, ...overrides) {
 }
 
 function getAgent(id, { overrides = null, project = null } = {}) {
-  const base = BY_ID.get(id) || BY_ID.get('orchestrator')
-  const globalOverride = overrides?.[base.id]
-  const projectOverride = project?.agentOverrides?.[base.id]
+  const canonical = resolveAgentId(id)
+  const base = BY_ID.get(canonical) || BY_ID.get('orchestrator')
+  const globalOverride = overrides?.[base.id] || overrides?.[id]
+  const projectOverride = project?.agentOverrides?.[base.id] || project?.agentOverrides?.[id]
   if (!globalOverride && !projectOverride) return base
   return mergeAgent(base, globalOverride, projectOverride)
 }
@@ -325,7 +259,7 @@ function getAgent(id, { overrides = null, project = null } = {}) {
 function listAgents({ overrides = null, project = null } = {}) {
   const baseList = AGENTS.map(agent => getAgent(agent.id, { overrides, project }))
   if (Array.isArray(project?.agents) && project.agents.length) {
-    const allowed = new Set(project.agents)
+    const allowed = new Set(project.agents.map(resolveAgentId))
     return baseList.filter(a => allowed.has(a.id))
   }
   return baseList
@@ -334,11 +268,10 @@ function listAgents({ overrides = null, project = null } = {}) {
 function agentForSkill(skill, opts = {}) {
   const name = String(skill?.name || '').toLowerCase()
   if (/irb|consent/.test(name)) return getAgent('regulatory-documentation', opts)
-  if (/nih|grant/.test(name)) return getAgent('grant-compliance', opts)
   if (/deck|slide|presentation/.test(name)) return getAgent('presentation-specialist', opts)
   if (/manuscript|writing/.test(name)) return getAgent('scientific-writer', opts)
-  if (/cite|review|lgtm/.test(name)) return getAgent('scientific-reviewer', opts)
-  if (/respirometry|analysis|data/.test(name)) return getAgent('data-scientist', opts)
+  if (/nih|grant|cite|review|lgtm/.test(name)) return getAgent('scientific-reviewer', opts)
+  if (/respirometry|analysis|data|simulat/.test(name)) return getAgent('biostatistician', opts)
   return getAgent('orchestrator', opts)
 }
 
@@ -388,23 +321,26 @@ class AgentRegistry {
     }
   }
   saveOverride(agentId, patch) {
-    if (!BY_ID.has(agentId)) throw new Error(`Unknown agent id: ${agentId}`)
+    const canonical = resolveAgentId(agentId)
+    if (!BY_ID.has(canonical)) throw new Error(`Unknown agent id: ${agentId}`)
     const current = this.readOverrides()
-    const next = { ...current, [agentId]: { ...(current[agentId] || {}), ...sanitizeAgentPatch(patch) } }
+    const next = { ...current, [canonical]: { ...(current[canonical] || {}), ...sanitizeAgentPatch(patch) } }
     fs.mkdirSync(path.dirname(this.file), { recursive: true })
     const tmp = `${this.file}.${randomUUID()}.tmp`
     fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { flag: 'wx' })
     try { fs.renameSync(tmp, this.file) } finally { try { fs.unlinkSync(tmp) } catch {} }
-    return getAgent(agentId, { overrides: next })
+    return getAgent(canonical, { overrides: next })
   }
   resetOverride(agentId) {
+    const canonical = resolveAgentId(agentId)
     const current = this.readOverrides()
+    delete current[canonical]
     delete current[agentId]
     fs.mkdirSync(path.dirname(this.file), { recursive: true })
     const tmp = `${this.file}.${randomUUID()}.tmp`
     fs.writeFileSync(tmp, JSON.stringify(current, null, 2), { flag: 'wx' })
     try { fs.renameSync(tmp, this.file) } finally { try { fs.unlinkSync(tmp) } catch {} }
-    return getAgent(agentId, { overrides: current })
+    return getAgent(canonical, { overrides: current })
   }
   list(project = null) { return listAgents({ overrides: this.readOverrides(), project }) }
   get(id, project = null) { return getAgent(id, { overrides: this.readOverrides(), project }) }
@@ -412,6 +348,8 @@ class AgentRegistry {
 
 module.exports = {
   AGENTS,
+  AGENT_ALIASES,
+  resolveAgentId,
   getAgent,
   listAgents,
   agentForSkill,
