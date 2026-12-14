@@ -282,7 +282,7 @@ function usesFolder(info, eff = null) {
 }
 
 // Run one model into one answer slot. Used for normal answers and for each quorum answer.
-async function runSlot(chat, slot, info, upto, signal, { useSession }) {
+async function runSlot(chat, slot, info, upto, signal, { useSession, feedback = null }) {
   const eff = effective(chat)
   const question = chat.messages[upto - 1]
   const images = (question.files || []).filter(f => f.image)
@@ -302,14 +302,26 @@ async function runSlot(chat, slot, info, upto, signal, { useSession }) {
     if (big) throw new Error(`${big.name} is ${big.chars.toLocaleString()} characters, too long for ${info.label}. Use a Claude model for long files.`)
     const skills = [...new Set([...(info.skills || []), ...(question.skill ? [question.skill] : [])])]
     const extra = typedDirsFor(chat, upto)
-    const tools = usesFolder(info, eff) ? T.makeTools({ root: eff.cwd, extraRoots: extra, level: levelOf(eff.permission), readDoc: extractText, onFile, signal, web: webOK() }) : null
-    const canRun = tools?.defs.some(d => d.function.name === 'run_command')
     const isProject = d => ['.git', 'package.json', 'pyproject.toml'].some(f => fs.existsSync(path.join(d, f)))
     const projects = extra.filter(isProject)
-    const pointed = extra.length ? ` The user also pointed you to ${extra.join(', ')} (use full paths there).${projects.length ? ` ${projects.join(', ')} ${projects.length > 1 ? 'are project folders' : 'is a project folder'} with the source code: to understand or change a program, start there (README, package.json or pyproject.toml, then the source files), not in its build or dist output, which holds packaged files you can't read.` : ''}` : ''
-    const folderNote = tools && `You can work with files in the folder ${eff.cwd} using your tools.${pointed} Your tools list, read, search and edit files${canRun ? ' and run allowed commands' : ''}${webOK() ? ', search the web, read web pages, read GitHub (including the user\'s private repositories), search Zenodo, clone and pull git repositories, and download files' : ''}. When you use the web, put only search terms in queries, never the user's private data or file contents. When the request is about a program, project or files there, look at them with the tools before answering instead of guessing. Paths are relative to that folder.${canRun ? '' : ' You cannot run commands or scripts at this chat\'s permission level; if a step needs one, say so in your answer instead of trying.'}`
+    // A project the user pointed to becomes the working folder, so relative paths mean its files.
+    const main = projects.at(-1) || eff.cwd
+    const others = [eff.cwd, ...extra].filter(d => d && path.resolve(d) !== path.resolve(main))
+    const tools = usesFolder(info, eff) ? T.makeTools({ root: main, extraRoots: others, level: levelOf(eff.permission), readDoc: extractText, onFile, signal, web: webOK(), readChars: Math.round((info.ctx || 8192) * 0.8) }) : null
+    const canRun = tools?.defs.some(d => d.function.name === 'run_command')
+    const folderNote = tools && [
+      `Your working folder is ${main}${projects.length ? ' (the project the user pointed you to; it has the source code)' : ''}. Relative paths mean files there.${others.length ? ` You can also use ${others.join(', ')} with full paths.` : ''}`,
+      `Your tools work directly on the user's computer: list_files, read_file and search_files look at files, and edit_file and write_file SAVE changes to the files on disk${canRun ? '; run_command runs allowed commands' : ''}${webOK() ? '. You can also search the web, read web pages, read GitHub (including the user\'s private repositories), search Zenodo, clone and pull git repositories, and download files' : ''}.`,
+      'When the user asks you to change, fix, add or implement something in their files, make the change yourself with edit_file (or write_file for a new file), then say what you changed. Don\'t tell them you can\'t edit files, and don\'t give them code to paste instead.',
+      'Never claim you read, checked or found something you didn\'t look at with a tool in this answer. Your memory holds only part of a long file: in a big file, use search_files to find the spot, then read_file from a little before that line, and copy old_text for edit_file exactly from what read_file showed.',
+      projects.length ? 'To understand or change a program, work in its source files, not its build or dist output.' : '',
+      webOK() ? 'When you use the web, put only search terms in queries, never the user\'s private data or file contents.' : '',
+      canRun ? '' : 'You cannot run commands or scripts at this chat\'s permission level; if a step needs one, say so in your answer instead of trying.',
+    ].filter(Boolean).join(' ')
     const system = [eff.instructions, folderNote, ...skills.map(B.skillText)].filter(Boolean).join('\n\n')
-    return B.runOllama({ model: info.model, turns: historyTurns(chat, upto, { vision: info.vision }), system, ctx: info.ctx, think: info.think, tools, onText, onActivity, signal })
+    const turns = historyTurns(chat, upto, { vision: info.vision })
+    if (feedback) turns.push({ role: 'assistant', content: feedback.text }, { role: 'user', content: `A check found a problem with that answer: ${feedback.problem} Do it properly now${tools ? ', using your tools (they work on the user\'s files)' : ''}, then give the full answer.` })
+    return B.runOllama({ model: info.model, turns, system, ctx: info.ctx, think: info.think, tools, onText, onActivity, signal })
   }
   if (info.kind === 'claude') {
     const r = await B.runClaude({ model: info.model, prompt: claudePrompt(chat, upto, { useSession }), sessionId: useSession ? chat.claudeSessionId : null,
@@ -679,7 +691,7 @@ async function autoAnswer(chat, reply, ac) {
   try {
     const route = await routeFor(chat, question, signal, step)
     reply.auto.why = route.why
-    let i = route.start, reason = route.why
+    let i = route.start, reason = route.why, retryWith = null
     while (i < route.list.length && !signal.aborted) {
       const info = route.list[i]
       if (info.kind !== 'ollama' && !(await cloudAllowed(chat, reply, info, reason, signal))) { reply.auto.keptLocal = true; break }
@@ -695,7 +707,8 @@ async function autoAnswer(chat, reply, ac) {
       let timedOut = false
       const timer = mins > 0 && !lastLevel ? setTimeout(() => { timedOut = true; attempt.abort() }, mins * 60_000) : null
       let r, err
-      try { r = await runSlot(chat, reply, info, upto, attempt.signal, { useSession: !claudeTried }) } catch (e) { err = e } finally { clearTimeout(timer); signal.removeEventListener('abort', onStop) }
+      const feedback = retryWith?.modelId === info.id ? retryWith : null
+      try { r = await runSlot(chat, reply, info, upto, attempt.signal, { useSession: !claudeTried, feedback }) } catch (e) { err = e } finally { clearTimeout(timer); signal.removeEventListener('abort', onStop) }
       if (signal.aborted) { reply.stopped = true; break }
       if (timedOut) err = new Error(`No answer after ${mins} minute${mins === 1 ? '' : 's'}`)
       if (err || !r?.text?.trim() || r.aborted) {
@@ -712,6 +725,9 @@ async function autoAnswer(chat, reply, ac) {
       if (v.adequate !== false) { reply.auto.checked = true; break }
       reason = `${info.label}'s answer fell short: ${v.problem || 'the check failed it'}`
       reply.auto.steps.push({ modelId: info.id, outcome: 'fell short', note: v.problem || '', text: reply.text, outputs: reply.outputs })
+      // A local model gets one more try with the check's note before Auto moves up.
+      if (info.kind === 'ollama' && !retryWith) { retryWith = { modelId: info.id, text: reply.text, problem: v.problem || 'it fell short.' }; step(`Asking ${info.label} to try again`); continue }
+      retryWith = null
       i++
     }
     if (reply.auto.keptLocal || (!reply.text && !reply.stopped)) {
@@ -984,6 +1000,18 @@ app.whenReady().then(() => {
   handle('chat:get', id => { const c = loadChat(id); if (c) { c.isRunning = running.has(id); c.cost = chatCost(c); c.effective = effective(c) } return c })
   handle('chat:create', arg => newChat(typeof arg === 'string' ? { modelId: arg } : arg))
   handle('chat:delete', id => { running.get(id)?.abort(); fs.rmSync(chatFile(id), { force: true }); return true })
+  // Editing a sent message: drop it and everything after it; the renderer then sends the new text.
+  handle('chat:editFrom', ({ chatId, msgId: id }) => {
+    const c = loadChat(chatId); if (!c) throw new Error('Chat not found')
+    if (running.has(chatId)) throw new Error('This chat is still answering. Stop it first.')
+    const i = c.messages.findIndex(m => m.id === id)
+    if (i < 0 || c.messages[i].role !== 'user') throw new Error('Message not found')
+    const old = c.messages[i]
+    c.messages = c.messages.slice(0, i)
+    c.claudeSessionId = null; c.claudeSyncedCount = 0 // the history changed, so Claude starts a fresh session from it
+    saveChat(c)
+    return { files: (old.files || []).map(f => f.path), skill: old.skill || null }
+  })
   handle('chat:update', ({ id, patch }) => {
     const c = loadChat(id); if (!c) return null
     for (const k of ['title', 'pinned', 'modelId', 'cwd', 'permission', 'instructions', 'projectId', 'cloudOK']) if (k in patch) c[k] = patch[k]

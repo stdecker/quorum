@@ -4,6 +4,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
+const cheerio = require('cheerio')
 
 const SKIP = new Set(['node_modules', '.git', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', '.cache'])
 const TEXTISH = /\.(txt|md|markdown|csv|tsv|json|ya?ml|xml|html?|css|js|mjs|cjs|ts|tsx|jsx|py|r|R|rmd|qmd|ipynb|tex|bib|sh|ps1|bat|ini|toml|cfg|log|sql|java|c|cpp|h|hpp|cs|go|rs|rb|php|m|jl|swift|kt)$/i
@@ -14,12 +15,12 @@ function toolDefs({ edit, commands, web }) {
   const p = { type: 'string', description: 'Path relative to the working folder' }
   const defs = [
     fn('list_files', 'List files and folders in the working folder or a subfolder.', { path: { ...p, description: 'Folder, relative to the working folder. Default "."' }, depth: { type: 'integer', description: 'How many levels down, 1 to 4. Default 2' } }),
-    fn('read_file', 'Read a file (text, code, PDF or Word). Long files come back in parts; ask for the next part with start_line.', { path: p, start_line: { type: 'integer', description: 'First line to read, from 1' } }, ['path']),
+    fn('read_file', 'Read a file (text, code, PDF or Word), with line numbers. Long files come back in parts; ask for the next part with start_line. In a long file, find the place first with search_files, then read from a little before that line.', { path: p, start_line: { type: 'integer', description: 'First line to read, from 1' } }, ['path']),
     fn('search_files', 'Search text files in the working folder for a regular expression. Returns matching lines with file and line number.', { pattern: { type: 'string' }, path: { ...p, description: 'Folder to search. Default "."' } }, ['pattern']),
   ]
   if (edit) defs.push(
-    fn('write_file', 'Create a file or replace its whole content.', { path: p, content: { type: 'string' } }, ['path', 'content']),
-    fn('edit_file', 'Replace one exact piece of text in a file. old_text must appear exactly once.', { path: p, old_text: { type: 'string' }, new_text: { type: 'string' } }, ['path', 'old_text', 'new_text']),
+    fn('write_file', 'Create a new file, or replace a whole file with complete new content. Never use it with partial content or placeholders like "// ... existing code ...": to change part of an existing file, use edit_file.', { path: p, content: { type: 'string' }, overwrite: { type: 'boolean', description: 'Needed to replace an existing file with much shorter content' } }, ['path', 'content']),
+    fn('edit_file', 'Change part of an existing file: replace one exact piece of text (old_text, copied exactly from the file, must appear once) with new_text. This saves the change to the file on disk.', { path: p, old_text: { type: 'string' }, new_text: { type: 'string' } }, ['path', 'old_text', 'new_text']),
   )
   if (web) defs.push(
     fn('web_search', 'Search the web. Returns titles, links and snippets. Use plain search terms only, never private data.', { query: { type: 'string' } }, ['query']),
@@ -35,23 +36,39 @@ function toolDefs({ edit, commands, web }) {
 }
 
 // root: the chat's folder. level: { full, commands[] }. readDoc(file): text of PDF/Word/other docs.
-function makeTools({ root, extraRoots = [], level, readDoc, onFile, signal, web = false }) {
+function makeTools({ root, extraRoots = [], level, readDoc, onFile, signal, web = false, readChars = MAX_READ }) {
   root = path.resolve(root)
   const roots = [root, ...extraRoots.map(r => path.resolve(r))]
+  const READ = Math.max(8000, Math.min(MAX_READ, readChars))
   const commands = level?.full ? 'all' : (level?.commands?.length ? level.commands : null)
   const within = (base, abs) => { const r = path.relative(base, abs); return !r.startsWith('..') && !path.isAbsolute(r) }
   const inside = rel => {
-    const abs = path.resolve(root, rel || '.')
+    let abs = path.resolve(root, rel || '.')
+    // A relative path that isn't in the main folder but is in one of the others means that one.
+    if (!path.isAbsolute(rel || '.') && !fs.existsSync(abs)) { const alt = roots.slice(1).map(b => path.resolve(b, rel)).find(a => fs.existsSync(a)); if (alt) abs = alt }
     if (!roots.some(b => within(b, abs))) throw new Error(`${rel} is outside the folders you can use (${roots.join('; ')}).`)
     return abs
   }
   const show = abs => (within(root, abs) ? path.relative(root, abs) || '.' : abs)
 
-  const pageText = html => html
-    .replace(/<(script|style|noscript|svg|head)[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/<\/(p|div|li|h[1-6]|tr|br|section|article)>/gi, '\n').replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
-    .replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n\n').trim()
+  const clean = s => String(s || '').replace(/[ \t\u00a0]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+  // Page text: the main content when the page marks it, with headings, list items and table rows on their own lines.
+  const pageText = html => {
+    const $ = cheerio.load(html)
+    $('script, style, noscript, svg, iframe, form, nav, footer, header, aside, [role=navigation], [aria-hidden=true]').remove()
+    const main = ['main', 'article', '[role=main]', '#content', '.content'].map(s => $(s).first()).find(n => n.length && n.text().trim().length > 200) || $('body')
+    main.find('h1, h2, h3, h4').each((_, e) => { $(e).prepend('\n\n## ').append('\n') })
+    main.find('li').each((_, e) => { $(e).prepend('\n- ') })
+    main.find('p, div, tr, br, section, pre, blockquote').each((_, e) => { $(e).append('\n') })
+    main.find('a[href^="http"]').each((_, e) => { const t = $(e).text().trim(); if (t && t.length < 80) $(e).append(` (${$(e).attr('href')})`) })
+    return clean(main.text())
+  }
+  // Search engines without an API key, tried in turn: any one can change its page or turn requests away.
+  const ENGINES = [
+    { name: 'DuckDuckGo', url: q => `https://html.duckduckgo.com/html/?q=${q}`, parse: $ => $('.result').map((_, r) => ({ title: $(r).find('.result__a').text(), href: $(r).find('.result__a').attr('href'), snip: $(r).find('.result__snippet').text() })).get() },
+    { name: 'DuckDuckGo Lite', url: q => `https://lite.duckduckgo.com/lite/?q=${q}`, parse: $ => $('a.result-link').map((_, a) => ({ title: $(a).text(), href: $(a).attr('href'), snip: $(a).closest('tr').nextAll('tr').first().find('.result-snippet').text() })).get() },
+    { name: 'Bing', url: q => `https://www.bing.com/search?q=${q}&setlang=en`, parse: $ => $('li.b_algo').map((_, r) => ({ title: $(r).find('h2').text(), href: $(r).find('h2 a').attr('href'), snip: $(r).find('.b_caption p, .b_lineclamp2, .b_lineclamp3').first().text() })).get() },
+  ]
   const get = async url => {
     const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Quorum', Accept: 'text/html,application/json,text/plain;q=0.9,*/*;q=0.5' }, signal: AbortSignal.any([AbortSignal.timeout(20_000), ...(signal ? [signal] : [])]), redirect: 'follow' })
     if (!r.ok) throw new Error(`${url} answered ${r.status}`)
@@ -139,20 +156,29 @@ function makeTools({ root, extraRoots = [], level, readDoc, onFile, signal, web 
       return `Saved ${show(dest)} (${Math.round(got / 1024)} KB).`
     },
     async web_search({ query }) {
-      const { body } = await get(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(String(query || '').slice(0, 300))}`)
-      const out = []
-      for (const m of body.matchAll(/<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g)) {
-        let href = m[1]; const u = href.match(/[?&]uddg=([^&]+)/); if (u) href = decodeURIComponent(u[1])
-        out.push(`${pageText(m[2])}\n${href}\n${pageText(m[3])}`)
-        if (out.length >= 8) break
+      const q = encodeURIComponent(String(query || '').slice(0, 300)), tried = []
+      for (const e of ENGINES) {
+        try {
+          const { body } = await get(e.url(q))
+          const hits = e.parse(cheerio.load(body)).map(h => {
+            let href = h.href || ''; const u = href.match(/[?&]uddg=([^&]+)/); if (u) href = decodeURIComponent(u[1])
+            if (href.startsWith('//')) href = 'https:' + href
+            const bing = href.match(/bing\.com\/ck\/a\?.*[?&]u=a1([^&]+)/)
+            if (bing) { try { href = Buffer.from(bing[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8') } catch {} }
+            return { title: clean(h.title), href, snip: clean(h.snip) }
+          }).filter(h => h.title && /^https?:/.test(h.href) && !/duckduckgo\.com\/y\.js|bing\.com\/aclick/.test(h.href)).slice(0, 8)
+          if (hits.length) return `Results from ${e.name}:\n\n` + hits.map(h => `${h.title}\n${h.href}${h.snip ? `\n${h.snip}` : ''}`).join('\n\n')
+          tried.push(`${e.name}: no results`)
+        } catch (err) { tried.push(`${e.name}: ${err.message}`) }
+        if (signal?.aborted) break
       }
-      return out.length ? out.join('\n\n') : 'No results (the search service may have blocked the request). Try fetch_url on a known site instead.'
+      return `No search results (${tried.join('; ')}). Try fetch_url on a site you know, such as pubmed.ncbi.nlm.nih.gov or the organization's own site.`
     },
     async fetch_url({ url }) {
       if (!/^https?:\/\//i.test(url || '')) throw new Error('Only http and https addresses can be read.')
       const { type, body } = await get(url)
       const text = /html/i.test(type) ? pageText(body) : body
-      return text.slice(0, MAX_READ) + (text.length > MAX_READ ? '\n(page cut off here)' : '')
+      return text.slice(0, READ) + (text.length > READ ? '\n(page cut off here)' : '')
     },
     list_files({ path: rel = '.', depth = 2 }) {
       const base = inside(rel), out = []
@@ -171,10 +197,12 @@ function makeTools({ root, extraRoots = [], level, readDoc, onFile, signal, web 
     async read_file({ path: rel, start_line = 1 }) {
       const abs = inside(rel)
       const text = TEXTISH.test(abs) || !/\.(pdf|docx?|pptx|xlsx)$/i.test(abs) ? fs.readFileSync(abs, 'utf8') : await readDoc(abs)
-      const lines = text.split(/\r?\n/), from = Math.max(1, +start_line || 1)
+      const lines = text.split(/\r?\n/), from = Math.min(Math.max(1, +start_line || 1), lines.length)
       let out = '', i = from - 1
-      for (; i < lines.length && out.length < MAX_READ; i++) out += `${i + 1}\t${lines[i]}\n`
-      return out + (i < lines.length ? `\n(${lines.length - i} more lines; continue with start_line ${i + 1})` : '')
+      for (; i < lines.length && out.length < READ; i++) out += `${i + 1}\t${lines[i]}\n`
+      const whole = from === 1 && i >= lines.length
+      return `${show(abs)}: ${lines.length} lines${whole ? '' : `; showing lines ${from}-${i}`}.\n` + out +
+        (i < lines.length ? `\n(${lines.length - i} more lines. To see more, call read_file with start_line ${i + 1}, or find a spot with search_files first.)` : '')
     },
     search_files({ pattern, path: rel = '.' }) {
       let re; try { re = new RegExp(pattern, 'i') } catch { re = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') }
@@ -193,8 +221,16 @@ function makeTools({ root, extraRoots = [], level, readDoc, onFile, signal, web 
       fs.statSync(base).isDirectory() ? walk(base) : walk(path.dirname(base))
       return hits.length ? hits.join('\n') : 'No matches.'
     },
-    write_file({ path: rel, content }) {
+    write_file({ path: rel, content, overwrite = false }) {
       const abs = inside(rel)
+      // Guard against replacing a whole file with a fragment ("// ... keep the rest ..."), which loses the file.
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        const old = fs.readFileSync(abs, 'utf8'), next = String(content ?? '')
+        if (/^\s*(\/\/|#|\/\*|<!--)\s*\.{3}|\.\.\.\s*(keep|existing|rest of|unchanged|other)|(keep|rest of) (all )?(the |your )?(other |existing )?(code|file|functions)/im.test(next))
+          throw new Error(`Not written: the new content has placeholders like "... existing code ...", so it would wipe out the rest of ${show(abs)}. Use edit_file to change just the part that needs changing.`)
+        if (old.length > 400 && next.length < old.length * 0.4 && !overwrite)
+          throw new Error(`Not written: ${show(abs)} has ${old.length} characters and the new content only ${next.length}. To change part of it, use edit_file. To really replace it with shorter content, call write_file again with overwrite true.`)
+      }
       fs.mkdirSync(path.dirname(abs), { recursive: true })
       fs.writeFileSync(abs, content ?? '')
       onFile?.(abs)

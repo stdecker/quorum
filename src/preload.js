@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('hub', {
   createChat: arg => invoke('chat:create', arg),
   deleteChat: id => invoke('chat:delete', id),
   updateChat: (id, patch) => invoke('chat:update', { id, patch }),
+  editFrom: (chatId, msgId) => invoke('chat:editFrom', { chatId, msgId }),
   send: arg => invoke('chat:send', arg),
   stop: id => invoke('chat:stop', id),
   check: (chatId, msgId) => invoke('chat:check', { chatId, msgId }),

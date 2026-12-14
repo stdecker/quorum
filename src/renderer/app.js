@@ -14,6 +14,7 @@ const ICON = {
   copy: '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>',
   check: '<svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg>',
   retry: '<svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
+  edit: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg>',
   swap: '<svg viewBox="0 0 24 24"><path d="M7 7h13l-4-4M17 17H4l4 4"/></svg>',
   file: '<svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>',
   image: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/></svg>',
@@ -398,7 +399,11 @@ function renderMsg(m, isLast) {
       n.appendChild(f)
     }
     if (m.skill) n.appendChild(el('div', 'skill-used', `${ICON.skill}${esc(m.skill)}`))
-    n.appendChild(el('div', 'bubble', esc(m.text)))
+    const bubble = el('div', 'bubble', esc(m.text)); n.appendChild(bubble)
+    const a = actionBar()
+    a.add(ICON.edit, 'Edit', () => editMessage(m, n), 'Change this message and answer it again. Everything after it is replaced.')
+    copyBtn(a, m.text)
+    n.appendChild(a)
     return n
   }
   if (m.role === 'quorum') return renderQuorum(m, isLast)
@@ -533,6 +538,30 @@ function questionFor(msg) {
   const msgs = state.chat.messages
   const i = msgs.findIndex(x => x.id === msg.id)
   return [...msgs.slice(0, i)].reverse().find(x => x.role === 'user')
+}
+// Edit a sent message in place; saving drops it and what follows, then sends the new text with the current model.
+function editMessage(m, node) {
+  if (runningChats.has(state.chat?.id)) { toast('Stop the current answer first'); return }
+  const box = el('div', 'edit-box')
+  const ta = el('textarea'); ta.value = m.text; ta.rows = Math.min(14, Math.max(3, m.text.split('\n').length + 1))
+  const later = state.chat.messages.length - state.chat.messages.indexOf(m) - 1
+  const row = el('div', 'row edit-row', `<span class="muted small-print">${later ? `Sends with ${esc(state.quorumOn ? 'the quorum' : modelById(state.modelId).label)} and replaces the ${later} message${later > 1 ? 's' : ''} after it.` : ''}</span>`)
+  const cancel = el('button', 'btn', 'Cancel'), save = el('button', 'btn primary', 'Save and send')
+  row.append(cancel, save); box.append(ta, row)
+  node.querySelector('.bubble').replaceWith(box); node.querySelector('.actions')?.remove()
+  ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length)
+  cancel.onclick = () => renderThread()
+  const go = async () => {
+    const text = ta.value.trim(); if (!text) { toast('The message is empty'); return }
+    save.disabled = true
+    try {
+      const { files, skill } = await window.hub.editFrom(state.chat.id, m.id)
+      state.chat = await window.hub.getChat(state.chat.id); renderThread()
+      await doSend(text, files, skill)
+    } catch (e) { save.disabled = false; toast(errText(e)) }
+  }
+  save.onclick = go
+  ta.onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); go() } else if (e.key === 'Escape') renderThread() }
 }
 async function resend(msg, modelId, quorum = false) {
   const q = questionFor(msg); if (!q) return
@@ -1121,20 +1150,46 @@ function renderPrompts() {
   if (!list.length) box.appendChild(el('div', 'muted small-print', 'No saved prompts yet.'))
   list.forEach((p, i) => {
     const row = el('div', 'prompt-row', `${ICON.prompt}<div><b>${esc(p.title)}</b><small>${esc(p.text.slice(0, 160))}</small>${p.modelId ? `<small class="muted">Uses ${esc(modelById(p.modelId).label)}</small>` : ''}</div>`)
-    const x = el('button', 'icon-btn', ICON.x); x.title = 'Delete'; x.onclick = () => { if (confirm(`Delete the saved prompt "${p.title}"?`)) saveSetting({ prompts: list.filter((_, k) => k !== i) }).then(renderPrompts) }
-    row.appendChild(x); box.appendChild(row)
+    const ed = el('button', 'icon-btn', ICON.edit); ed.title = 'Edit'; ed.onclick = () => editPrompt(i)
+    const x = el('button', 'icon-btn', ICON.x); x.title = 'Delete'; x.onclick = () => { if (confirm(`Delete the saved prompt "${p.title}"?`)) { if (editingPrompt === i) stopEditingPrompt(); saveSetting({ prompts: list.filter((_, k) => k !== i) }).then(renderPrompts) } }
+    if (editingPrompt === i) row.classList.add('editing')
+    row.append(ed, x); box.appendChild(row)
   })
   fillModelSelect($('#prModel'), 'Keep the current model')
   renderStarters()
+}
+let editingPrompt = null
+function editPrompt(i) {
+  const p = state.settings.prompts[i]; if (!p) return
+  editingPrompt = i
+  $('#prTitle').value = p.title; $('#prText').value = p.text; $('#prModel').value = p.modelId || ''
+  $('#prStarter').checked = (state.settings.starters || []).some(s => s.title === p.title && s.text === p.text)
+  $('#prAdd').textContent = 'Save changes'; $('#prCancel').hidden = false
+  renderPrompts(); $('#prText').focus(); $('#prTitle').scrollIntoView({ block: 'center' })
+}
+function stopEditingPrompt() {
+  editingPrompt = null
+  $('#prTitle').value = ''; $('#prText').value = ''; $('#prStarter').checked = false
+  $('#prAdd').textContent = 'Save prompt'; $('#prCancel').hidden = true
 }
 async function addPrompt() {
   const title = $('#prTitle').value.trim(), text = $('#prText').value.trim()
   if (!title || !text) { toast('A saved prompt needs a name and text'); return }
   const p = { title, text, modelId: $('#prModel').value || null }
-  const patch = { prompts: [...(state.settings.prompts || []), p] }
-  if ($('#prStarter').checked) patch.starters = [...(state.settings.starters || []), { ...p }]
-  await saveSetting(patch)
-  $('#prTitle').value = ''; $('#prText').value = ''; $('#prStarter').checked = false
+  const list = [...(state.settings.prompts || [])]
+  let starters = [...(state.settings.starters || [])]
+  if (editingPrompt !== null && list[editingPrompt]) {
+    // Update in place; a matching start-screen card follows the edit, or goes if the box was unticked.
+    const old = list[editingPrompt]; list[editingPrompt] = p
+    const k = starters.findIndex(s => s.title === old.title && s.text === old.text)
+    if (k >= 0) { if ($('#prStarter').checked) starters[k] = { ...starters[k], ...p }; else starters.splice(k, 1) }
+    else if ($('#prStarter').checked) starters.push({ ...p })
+  } else {
+    list.push(p)
+    if ($('#prStarter').checked) starters.push({ ...p })
+  }
+  await saveSetting({ prompts: list, starters })
+  stopEditingPrompt()
   if (!state.chat) renderThread()
   renderPrompts()
 }
@@ -1264,6 +1319,7 @@ function wire() {
   $('#pullBtn').onclick = startPull
   $('#pullName').addEventListener('keydown', e => { if (e.key === 'Enter') startPull() })
   $('#prAdd').onclick = addPrompt
+  $('#prCancel').onclick = () => { stopEditingPrompt(); renderPrompts() }
   $('#lightbox').onclick = () => $('#lightbox').classList.remove('on')
   document.addEventListener('click', e => { if (!e.target.closest('.popover')) closeMenus() })
   document.addEventListener('keydown', e => {

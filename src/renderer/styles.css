@@ -361,6 +361,13 @@ html[data-size="large"] body { font-size: 16px; }
 /* prompts and usage */
 .prompt-row { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-bottom: 1px solid var(--line); }
 .prompt-row > div { flex: 1; }
+.prompt-row.editing { background: var(--surface); border-radius: 10px; padding-left: 8px; }
+.msg.user .actions { justify-content: flex-end; }
+.msg.user:hover .actions { opacity: 1; }
+.edit-box { width: min(640px, 70vw); }
+.edit-box textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--surface); color: var(--text); resize: vertical; }
+.edit-row { justify-content: flex-end; align-items: center; gap: 8px; margin-top: 6px; }
+.edit-row span { flex: 1; }
 .prompt-row small { display: block; color: var(--muted); font-size: 12.5px; }
 .prompt-row svg { color: var(--accent); margin-top: 2px; }
 .prompt-edit { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }

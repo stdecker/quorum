@@ -227,14 +227,26 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, onTe
   let shown = '' // text from earlier rounds (before tool calls)
   const seen = new Map() // call signature -> times run
   let stuck = false, nudged = false
+  // Keep the conversation inside the model's memory: past this, the oldest tool output is dropped.
+  const budget = Math.round((ctx || 8192) * 2.6)
+  const size = () => messages.reduce((n, m) => n + (m.content?.length || 0) + JSON.stringify(m.tool_calls || '').length, 0)
+  const trim = () => {
+    for (const m of messages) {
+      if (size() <= budget) break
+      if (m.role === 'tool' && !m.trimmed) { m.content = '(Earlier tool output removed to save memory. Run the tool again if you still need it.)'; m.trimmed = true; if (m.sig) seen.delete(m.sig) }
+    }
+  }
+  // Gemma sometimes leaks its thinking markers ("thought" / "<channel|>") into the answer.
+  const tidy = s => s.replace(/(^|\n)[ \t]*thought[ \t]*\n+[ \t]*<channel\|>/g, '$1').replace(/<\|?channel\|?>/g, '')
   for (let round = 0; ; round++) {
     const toolsNow = tools && round < 15 && !stuck
+    trim()
     let res
     try {
       res = await fetch(`${OLLAMA}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, stream: true, think: !!think, messages, ...(format ? { format } : {}), ...(toolsNow ? { tools: tools.defs } : {}),
+        body: JSON.stringify({ model, stream: true, think: !!think, messages: messages.map(({ role, content, tool_calls, tool_name, images }) => ({ role, content, ...(tool_calls ? { tool_calls } : {}), ...(tool_name ? { tool_name } : {}), ...(images ? { images } : {}) })), ...(format ? { format } : {}), ...(toolsNow ? { tools: tools.defs } : {}),
           options: { temperature: 0.2, ...(ctx ? { num_ctx: ctx } : {}) } }),
         signal,
       })
@@ -261,7 +273,7 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, onTe
           if (o.error) throw new Error(`Ollama: ${o.error}`)
           if (o.message?.tool_calls?.length) calls.push(...o.message.tool_calls)
           const piece = o.message?.content ?? ''
-          if (piece) { text += piece; onText(shown + text) }
+          if (piece) { text += piece; onText(tidy(shown + text)) }
         }
       }
     } catch (e) {
@@ -275,7 +287,7 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, onTe
       if (text.trim()) shown += text.trim() + '\n\n'
       continue
     }
-    if (!calls.length || !toolsNow) return { text: shown + text }
+    if (!calls.length || !toolsNow) return { text: tidy(shown + text) }
     messages.push({ role: 'assistant', content: text, tool_calls: calls })
     if (text.trim()) shown += text.trim() + '\n\n'
     for (const c of calls) {
@@ -288,7 +300,7 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, onTe
       if (n >= 3) stuck = true
       const out = n > 1 ? `You already ran ${name} with these arguments. Don't repeat it. Use what you have, or tell the user what you couldn't do.` : (onActivity(tools.describe(name, args)), await tools.call(name, args))
       if (signal?.aborted) return { text: shown, aborted: true }
-      messages.push({ role: 'tool', content: out.slice(0, 70_000), tool_name: name })
+      messages.push({ role: 'tool', content: out.slice(0, Math.max(6000, Math.round(budget / 3))), tool_name: name, sig })
     }
   }
 }
