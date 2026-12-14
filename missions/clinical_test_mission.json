@@ -1,0 +1,21 @@
+{
+  "id": "clinical_test_mission",
+  "name": "Clinical Protocol Draft & Audit",
+  "description": "A test mission to draft a study objective and have a local model audit it.",
+  "steps": [
+    {
+      "id": "draft_objective",
+      "name": "Draft Study Objective",
+      "modelId": "claude-3-5-sonnet",
+      "instruction": "You are a Clinical Development Director. Based on the following input, write a formal, concise Study Objective for a clinical trial. Input: {{input}}",
+      "outputKey": "draft"
+    },
+    {
+      "id": "audit_objective",
+      "name": "Regulatory Audit",
+      "modelId": "llama3",
+      "instruction": "You are a Regulatory Affairs Specialist. Review the following Study Objective for clarity, safety implications, and regulatory compliance. Identify any potential red flags. Draft: {{draft}}",
+      "outputKey": "audit_report"
+    }
+  ]
+}

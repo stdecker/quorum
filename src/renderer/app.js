@@ -155,7 +155,10 @@ function chatItem(c) {
   const item = el('div', 'chat-item' + (state.chat?.id === c.id ? ' active' : ''))
   const m = modelById(c.modelId)
   item.innerHTML = `<span class="dot" style="background:${KIND_COLOR[m.kind]}"></span><span class="t">${esc(c.title)}</span>`
-  if (runningChats.has(c.id)) item.appendChild(el('span', 'spin'))
+  const status = runningChats.has(c.id) ? (c.status === 'multiple-agents' ? c.status : 'working') : (c.status || 'idle')
+  const marks = { 'completed-unread': ['●', 'Completed, unread'], 'needs-input': ['!', 'Requires your input'], 'multiple-agents': ['⋯', 'Multiple agents working'], failed: ['!', 'Failed or blocked'], paused: ['Ⅱ', 'Paused after interruption'], cancelled: ['×', 'Cancelled'] }
+  if (status === 'working') { const indicator = el('span', 'spin'); indicator.title = 'Working'; item.appendChild(indicator) }
+  else if (marks[status]) { const [mark, label] = marks[status]; const indicator = el('span', `chat-status ${status}`, mark); indicator.title = label; indicator.setAttribute('aria-label', label); item.appendChild(indicator) }
   const more = el('button', 'more', ICON.more); more.title = 'More'
   more.onclick = e => { e.stopPropagation(); openChatMenu(c, more) }
   item.appendChild(more)
@@ -233,15 +236,37 @@ const realModels = () => state.models.filter(m => m.kind !== 'auto')
 function fillModelSelect(sel, inheritLabel, noAuto = false) {
   sel.innerHTML = (inheritLabel ? `<option value="">${esc(inheritLabel)}</option>` : '') + (noAuto ? realModels() : state.models).map(m => `<option value="${m.id}">${esc(m.label)}</option>`).join('')
 }
-function openProject(p, moveChatId = null) {
-  editingProject = p ? { ...p } : { name: '', cwd: null, permission: null, modelId: null, instructions: '' }
+async function openProject(p, moveChatId = null) {
+  editingProject = p ? { ...p } : { name: '', cwd: null, permission: null, modelId: null, privacyPolicy: 'ask-before-cloud', pythonVenv: null, agents: [], skills: [], templates: [], instructions: '', resourceBudget: {} }
   moveAfterSave = moveChatId
   $('#projectTitle').textContent = p ? 'Project settings' : 'New project'
   $('#pjName').value = editingProject.name
   $('#pjCwd').value = editingProject.cwd || ''
   fillModelSelect($('#pjModel'), `Default (${modelById(state.settings.defaultModel).label})`); $('#pjModel').value = editingProject.modelId || ''
   fillPermSelect($('#pjPermission'), `Default (${permLabel(state.settings.permission)})`); $('#pjPermission').value = editingProject.permission || ''
+  $('#pjPrivacy').value = editingProject.privacyPolicy || 'ask-before-cloud'
   $('#pjInstructions').value = editingProject.instructions || ''
+  $('#pjPythonVenv').value = editingProject.pythonVenv || ''
+  $('#pjSciStatus').textContent = ''
+  const budget = editingProject.resourceBudget || {}
+  $('#pjBudgetCalls').value = budget.maxCalls ?? ''; $('#pjBudgetTokens').value = budget.maxTokens ?? ''
+  $('#pjBudgetCloudCalls').value = budget.maxCloudCalls ?? ''; $('#pjBudgetCost').value = budget.maxCostUsd ?? ''
+  const u = editingProject.budgetUsage
+  $('#pjBudgetUsage').textContent = u ? `Used: ${u.calls || 0} calls (${u.cloudCalls || 0} cloud) · ${(u.providerReportedTokens || 0).toLocaleString()} reported / ${(u.estimatedTokens || 0).toLocaleString()} est. tokens · ${money(u.estimatedCostUsd || 0)} est.` : 'No recorded project usage yet.'
+  $('#pjResetBudget').classList.toggle('hidden', !p || !u)
+  const [agents, templates] = await Promise.all([window.hub.listAgents(), window.hub.listTemplates()])
+  const fillChecks = (sel, items, selected) => {
+    const box = $(sel); box.innerHTML = ''
+    if (!items.length) { box.appendChild(el('span', 'muted small-print', 'None available')); return }
+    const set = new Set(selected || [])
+    for (const item of items) {
+      const lbl = el('label', 'check-row', `<input type="checkbox" value="${esc(item.id)}" ${set.has(item.id) ? 'checked' : ''}><span>${esc(item.label)}</span>`)
+      box.appendChild(lbl)
+    }
+  }
+  fillChecks('#pjAgents', agents.map(a => ({ id: a.id, label: a.name })), editingProject.agents)
+  fillChecks('#pjSkills', state.skills.filter(s => s.enabled !== false).map(s => ({ id: s.id || s.name, label: s.name })), editingProject.skills)
+  fillChecks('#pjTemplates', templates.map(t => ({ id: t.id, label: `${t.name} (${t.format})` })), editingProject.templates)
   $('#pjDelete').classList.toggle('hidden', !p)
   $('#projectBack').classList.add('on')
   setTimeout(() => $('#pjName').focus(), 50)
@@ -249,17 +274,33 @@ function openProject(p, moveChatId = null) {
 async function saveProject() {
   const name = $('#pjName').value.trim()
   if (!name) { toast('Give the project a name'); return }
-  const saved = await window.hub.saveProject({ ...editingProject, name, cwd: $('#pjCwd').value || null, modelId: $('#pjModel').value || null,
-    permission: $('#pjPermission').value || null, instructions: $('#pjInstructions').value })
-  $('#projectBack').classList.remove('on')
-  if (moveAfterSave) await window.hub.updateChat(moveAfterSave, { projectId: saved.id })
-  await refreshChats()
-  if (state.chat) state.chat = await window.hub.getChat(state.chat.id)
-  renderHeader()
+  const checked = sel => [...document.querySelectorAll(`${sel} input:checked`)].map(i => i.value)
+  try {
+    const saved = await window.hub.saveProject({
+      ...editingProject,
+      name,
+      cwd: $('#pjCwd').value || null,
+      modelId: $('#pjModel').value || null,
+      permission: $('#pjPermission').value || null,
+      privacyPolicy: $('#pjPrivacy').value || 'ask-before-cloud',
+      pythonVenv: $('#pjPythonVenv').value.trim() || null,
+      agents: checked('#pjAgents'),
+      skills: checked('#pjSkills'),
+      templates: checked('#pjTemplates'),
+      instructions: $('#pjInstructions').value,
+      resourceBudget: readBudgetFields('pjBudget'),
+    })
+    $('#projectBack').classList.remove('on')
+    if (moveAfterSave) await window.hub.updateChat(moveAfterSave, { projectId: saved.id })
+    await refreshChats()
+    if (state.chat) state.chat = await window.hub.getChat(state.chat.id)
+    renderHeader()
+  } catch (e) { toast(errText(e), 6000) }
 }
 
 // ---------- chat view ----------
 async function openChat(id) {
+  await window.hub.acknowledgeChat(id)
   const chat = await window.hub.getChat(id)
   if (!chat) { toast('That chat could not be found'); refreshChats(); return }
   state.chat = chat
@@ -283,7 +324,8 @@ function renderAll() { renderHeader(); renderThread(); renderComposer(); renderS
 function effectiveNow() {
   if (state.chat?.effective) return state.chat.effective
   const p = projectById(state.newProjectId)
-  return { cwd: p?.cwd || state.settings.defaultCwd, permission: p?.permission || state.settings.permission, project: p }
+  const privacyPolicy = p?.privacyPolicy || (state.settings.autoCloud === 'never' ? 'local-only' : state.settings.autoCloud === 'always' ? 'allow-cloud' : 'ask-before-cloud')
+  return { cwd: p?.cwd || state.settings.defaultCwd, permission: p?.permission || state.settings.permission, privacyPolicy, project: p }
 }
 function renderHeader() {
   $('#chatTitle').textContent = state.chat?.title || 'New chat'
@@ -291,6 +333,9 @@ function renderHeader() {
   const p = state.chat ? projectById(state.chat.projectId) : projectById(state.newProjectId)
   const badge = $('#projectBadge'); badge.classList.toggle('hidden', !p); badge.textContent = p?.name || ''
   badge.onclick = () => p && openProject(p)
+  $('#privacyChip').classList.toggle('hidden', eff.privacyPolicy !== 'local-only')
+  const curM = modelById(state.modelId)
+  $('#returnAutoChip').classList.toggle('hidden', state.quorumOn || state.slidesOn || curM.kind === 'auto' || curM.kind === 'ollama')
   const claude = state.quorumOn ? state.quorumSel.some(id => usesFolder(modelById(id))) : usesFolder(modelById(state.modelId))
   $('#folderChip').classList.toggle('hidden', !claude)
   $('#permChip').classList.toggle('hidden', !claude)
@@ -313,6 +358,20 @@ function renderThread() {
   if (!msgs.length) { box.appendChild(emptyState()); return }
   const thread = el('div', 'thread')
   msgs.forEach((m, i) => thread.appendChild(renderMsg(m, i === msgs.length - 1)))
+  if (state.chat?.status === 'paused' && !runningChats.has(state.chat.id)) {
+    const banner = el('div', 'paused-banner', '<div><b>Task paused</b><span>Resume from the last user prompt when you are ready.</span></div>')
+    const resumeBtn = el('button', 'btn primary', 'Resume task')
+    resumeBtn.onclick = async () => {
+      try {
+        runningChats.add(state.chat.id)
+        await window.hub.resume(state.chat.id)
+        state.chat = await window.hub.getChat(state.chat.id)
+        renderAll()
+      } catch (e) { runningChats.delete(state.chat.id); toast(errText(e), 6000) }
+    }
+    banner.appendChild(resumeBtn)
+    thread.appendChild(banner)
+  }
   box.appendChild(thread)
   box.scrollTop = box.scrollHeight
 }
@@ -436,10 +495,19 @@ function autoTrail(m) {
   if (m.auto.why) lines.push(`Picked for: ${esc(m.auto.why)}`)
   for (const s of m.auto.steps || []) {
     const who = esc(modelById(s.modelId).label)
-    lines.push(s.outcome === 'failed' ? `${who} couldn't answer: ${esc(s.note)}` : s.outcome === 'replaced' ? `${who} answered first; you asked for a stronger model` : `${who}'s answer fell short${s.note ? `: ${esc(s.note)}` : ''}`)
+    lines.push(s.outcome === 'failed' ? `${who} couldn't answer: ${esc(s.note)}` : s.outcome === 'budget-blocked' ? `${who} was not called: ${esc(s.note)}` : s.outcome === 'replaced' ? `${who} answered first; you asked for a stronger model` : `${who}'s answer fell short${s.note ? `: ${esc(s.note)}` : ''}`)
   }
   if (m.auto.note) lines.push(esc(m.auto.note))
   if (!m.pending && m.auto.checked) lines.push('A local check passed this answer')
+  if (m.auto.review) lines.push(`Independent review: ${esc(m.auto.review.agentId)} · ${esc(modelById(m.auto.review.modelId).label)} (${esc(m.auto.review.reason)})`)
+  if (m.auto.reviewSkipped) lines.push(`Review not run: ${esc(m.auto.reviewSkipped)}${m.auto.humanReviewRequired ? ' · Human review required' : ''}`)
+  if (m.auto.reviewRequired && !m.auto.review && !m.auto.reviewSkipped) lines.push('Independent review required for this high-risk task')
+  if (m.skillRuns?.length) lines.push(`Skills: ${m.skillRuns.map(s => `${esc(s.name)} · ${esc(s.agentName || s.agentId)}${s.version ? ` · ${esc(s.version.slice(0, 12))}` : ''}`).join('; ')}`)
+  if (m.auto.resourceConsumption) {
+    const r = m.auto.resourceConsumption, usage = r.providerReportedTokens ? `${r.providerReportedTokens.toLocaleString()} provider-reported tokens` : 'provider token usage unavailable'
+    const cost = r.actualCostUsd != null ? `$${r.actualCostUsd.toFixed(4)} actual cost` : `${r.costUnknownCalls ? 'cost unknown for cloud calls' : `$${r.estimatedCostUsd.toFixed(4)} estimated cost`}`
+    lines.push(`Resources: ${r.calls} calls · ${usage} · ${r.estimatedTokens.toLocaleString()} estimated tokens · ${cost}`)
+  }
   box.innerHTML = lines.map(l => `<div>${l}</div>`).join('')
   const earlier = (m.auto.steps || []).filter(s => s.text)
   for (const s of earlier) {
@@ -455,6 +523,7 @@ function approvalCard(m) {
   const btn = (t, choice, cls = 'btn') => { const b = el('button', cls, t); b.onclick = () => window.hub.approve(m.id, choice); row.appendChild(b) }
   btn('Allow once', 'once', 'btn primary')
   if (w.perChat) btn('Allow for this chat', 'chat')
+  btn('Always allow', 'always')
   btn('Keep on this PC', 'local')
   c.appendChild(row)
   return c
@@ -579,17 +648,39 @@ function findSlot(chat, id) {
   }
   return null
 }
+const streamPending = new Map()
+const streamLastRender = new Map()
+function flushStreamRender(msgId) {
+  const job = streamPending.get(msgId)
+  if (!job) return
+  streamPending.delete(msgId)
+  streamLastRender.set(msgId, performance.now())
+  const { chatId, text, activity } = job
+  if (state.chat?.id !== chatId) return
+  const node = document.querySelector(`[data-id="${msgId}"]`); if (!node) return
+  const box = $('#messages')
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140
+  const act = node.querySelector(':scope > .slot > .activity')
+  if (act && Number(act.dataset.count || 0) !== (activity?.length || 0)) {
+    fillActivity(act, activity)
+    act.dataset.count = String(activity?.length || 0)
+  }
+  const content = node.querySelector(':scope > .slot > .content')
+  if (content && text) { content.innerHTML = ''; const b = md(text); b.classList.add('cursor'); content.appendChild(b) }
+  if (atBottom) box.scrollTop = box.scrollHeight
+}
 window.hub.onStream(({ chatId, msgId, text, activity }) => {
   if (state.chat?.id !== chatId) return
   const m = findSlot(state.chat, msgId); if (!m) return
   m.text = text; m.activity = activity
-  const node = document.querySelector(`[data-id="${msgId}"]`); if (!node) return
-  const box = $('#messages')
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140
-  const act = node.querySelector(':scope > .slot > .activity'); if (act) fillActivity(act, activity)
-  const content = node.querySelector(':scope > .slot > .content')
-  if (content && text) { content.innerHTML = ''; const b = md(text); b.classList.add('cursor'); content.appendChild(b) }
-  if (atBottom) box.scrollTop = box.scrollHeight
+  const hadPending = streamPending.has(msgId)
+  streamPending.set(msgId, { chatId, text, activity })
+  if (hadPending) return
+  const len = (text || '').length
+  const minInterval = len > 8000 ? 140 : len > 3000 ? 90 : 40
+  const elapsed = performance.now() - (streamLastRender.get(msgId) || 0)
+  if (elapsed >= minInterval) requestAnimationFrame(() => flushStreamRender(msgId))
+  else setTimeout(() => requestAnimationFrame(() => flushStreamRender(msgId)), Math.max(16, minInterval - elapsed))
 })
 window.hub.onChanged(async ({ chatId }) => {
   const c = await window.hub.getChat(chatId)
@@ -656,10 +747,11 @@ function renderComposer() {
   $('#input').placeholder = state.slidesOn ? (hasDeck && !$('#dkFresh').checked ? 'Describe a change to the storyboard...' : 'Describe the talk and attach your material (manuscript, abstract, figures)...') : state.quorumOn ? 'Ask the quorum...' : `Message ${m.label}...`
   $('#composerHint').textContent = state.settings.sendKey === 'ctrl' ? 'Ctrl+Enter to send' : 'Enter to send, Shift+Enter for a new line'
   const busy = state.chat && runningChats.has(state.chat.id)
+  $('#pauseBtn').classList.toggle('hidden', !busy)
   const send = $('#send')
   send.classList.toggle('stop', !!busy)
   send.innerHTML = busy ? ICON.stop : ICON.send
-  send.title = busy ? 'Stop' : 'Send'
+  send.title = busy ? 'Stop (cancel)' : 'Send'
   send.disabled = !busy && !$('#input').value.trim()
   const tag = $('#skillTag')
   tag.classList.toggle('hidden', !state.skill)
@@ -681,7 +773,7 @@ async function doSend(text, files, skill) {
   if (state.slidesOn) {
     const template = $('#dkTemplate').value
     if (!template || template === '__add') { toast('Pick or add a slide template first'); return false }
-    deck = { template, arc: $('#dkArc').value, minutes: +$('#dkMinutes').value || 12, fresh: $('#dkFresh').checked }
+    deck = { template, arc: $('#dkArc').value, minutes: +$('#dkMinutes').value || 12, fresh: $('#dkFresh').checked, webEnrichment: $('#dkWeb').checked }
   }
   if (quorum && quorum.length < 2) { toast('Pick at least two models for the quorum'); return false }
   try {
@@ -714,7 +806,7 @@ async function submit() {
 function slashItems(q) {
   const f = q.toLowerCase()
   const prompts = (state.settings.prompts || []).filter(p => !f || p.title.toLowerCase().includes(f)).map(p => ({ type: 'prompt', ...p }))
-  const skills = state.skills.filter(s => !f || s.name.toLowerCase().includes(f) || s.description.toLowerCase().includes(f)).map(s => ({ type: 'skill', ...s }))
+  const skills = state.skills.filter(s => s.enabled !== false && (!f || s.name.toLowerCase().includes(f) || s.description.toLowerCase().includes(f))).map(s => ({ type: 'skill', ...s }))
   return [...prompts, ...skills].slice(0, 40)
 }
 function updateSlash() {
@@ -750,7 +842,7 @@ function pickSlash(i) {
   const input = $('#input')
   if (/^\/[\w:-]*$/.test(input.value)) input.value = ''
   if (it.type === 'skill') {
-    state.skill = it.name
+    state.skill = it.id || it.name
     const kind = modelById(state.modelId).kind
     if (!state.quorumOn && kind === 'ollama') toast(`${it.name}'s instructions will be given to ${modelById(state.modelId).label} with this message`)
   } else {
@@ -897,6 +989,8 @@ function showTab(name) {
   if (name === 'connectors') renderConnectors()
   if (name === 'slides') renderSlidesSettings()
   if (name === 'auto') renderAutoSettings()
+  if (name === 'skills') renderSkillManager()
+  if (name === 'agents') renderAgentManager()
 }
 async function openSettings(tab = 'general') {
   const s = state.settings
@@ -904,6 +998,7 @@ async function openSettings(tab = 'general') {
   $('#setCwd').value = s.defaultCwd
   fillPermSelect($('#setPermission')); $('#setPermission').value = s.permission
   $('#setTheme').value = s.theme; $('#setSize').value = s.fontSize; $('#setSendKey').value = s.sendKey
+  $('#setInputNotifications').checked = !!s.inputNotifications
   const sw = $('#setAccent'); sw.innerHTML = ''
   for (const [k, c] of Object.entries(ACCENTS)) {
     const b = el('button', 'swatch' + (s.accent === k ? ' on' : '')); b.style.background = c; b.title = k
@@ -919,7 +1014,8 @@ async function renderLocalModels() {
   const all = (await window.hub.models({ includeHidden: true, fresh: true })).filter(m => m.kind === 'ollama')
   box.innerHTML = ''
   if (!all.length) { box.appendChild(el('div', 'muted small-print', state.status.ollama ? 'No local models yet. Download one above.' : 'Ollama is not running. Start it from the Start menu, then reopen Settings.')); return }
-  const skillOpts = state.skills.map(s => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join('')
+  const enabledSkills = state.skills.filter(s => s.enabled !== false)
+  const skillOpts = enabledSkills.map(s => `<option value="${esc(s.id || s.name)}">${esc(s.name)}</option>`).join('')
   for (const m of all) {
     const row = el('div', 'lm' + (m.hidden ? ' is-hidden' : ''))
     const gb = m.size ? `${(m.size / 1e9).toFixed(1)} GB` : ''
@@ -938,9 +1034,10 @@ async function renderLocalModels() {
     row.querySelector('.lm-think')?.addEventListener('change', e => save({ think: e.target.checked }))
     row.querySelector('.lm-hide').onchange = e => { row.classList.toggle('is-hidden', e.target.checked); save({ hidden: e.target.checked }) }
     const list = row.querySelector('.lm-skill-list')
+    const skillLabel = id => state.skills.find(s => s.id === id || s.name === id || s.dir === id)?.name || id
     const drawSkills = skills => {
       list.innerHTML = skills.length ? '' : '<span class="muted">none</span>'
-      for (const s of skills) { const c = el('span', 'tag-chip', `${esc(s)}`); const x = el('button', '', ICON.x); x.onclick = () => { const n = skills.filter(k => k !== s); save({ skills: n }); drawSkills(n) }; c.appendChild(x); list.appendChild(c) }
+      for (const s of skills) { const c = el('span', 'tag-chip', `${esc(skillLabel(s))}`); const x = el('button', '', ICON.x); x.onclick = () => { const n = skills.filter(k => k !== s); save({ skills: n }); drawSkills(n) }; c.appendChild(x); list.appendChild(c) }
     }
     drawSkills(m.skills || [])
     row.querySelector('.lm-add-skill').onchange = e => { const v = e.target.value; e.target.value = ''; if (!v || (m.skills || []).includes(v)) return; m.skills = [...(m.skills || []), v]; save({ skills: m.skills }); drawSkills(m.skills) }
@@ -950,6 +1047,528 @@ async function renderLocalModels() {
     }
     box.appendChild(row)
   }
+}
+async function refreshSkills() {
+  state.skills = await window.hub.skills()
+  await reloadModels()
+}
+async function renderSkillManager() {
+  const box = $('#skillList'); box.innerHTML = '<div class="muted small-print">Loading installed skills...</div>'
+  try { state.skills = await window.hub.skills() } catch (e) { box.innerHTML = `<div class="error">${esc(errText(e))}</div>`; return }
+  box.innerHTML = ''
+  if (!state.skills.length) box.appendChild(el('div', 'muted small-print', 'No skills found. Import a skill folder, ZIP, or GitHub repository above.'))
+  for (const s of state.skills) {
+    const status = !s.managed ? 'Claude Code skill' : s.enabled ? 'Enabled' : s.reviewed ? 'Reviewed, disabled' : 'Review required'
+    const row = el('div', 'skill-row')
+    row.innerHTML = `<div class="lm-head"><b>${esc(s.name)}</b><span class="skill-state">${esc(status)}</span></div>
+      <p>${esc(s.description || '')}</p><div class="lm-tags"><span>${esc(s.source || 'local')}</span>${s.version ? `<span>${esc(s.version.slice(0, 12))}</span>` : ''}${s.license ? `<span>${esc(s.license)}</span>` : ''}${s.compatibility?.hasScripts ? '<span>contains scripts</span>' : ''}</div>
+      <div class="lm-foot"></div>`
+    if (s.managed) {
+      const foot = row.querySelector('.lm-foot'), inspect = el('button', 'btn', 'Inspect contents and risks')
+      inspect.onclick = () => inspectSkill(s.id)
+      foot.appendChild(inspect)
+      if (s.reviewed) {
+        const toggle = el('button', 'btn', s.enabled ? 'Disable' : 'Enable')
+        toggle.onclick = async () => { try { await window.hub.enableSkill(s.id, !s.enabled); await refreshSkills(); renderSkillManager() } catch (e) { toast(errText(e), 5000) } }
+        foot.appendChild(toggle)
+      }
+    }
+    box.appendChild(row)
+  }
+  await renderTemplateLibrary()
+}
+async function renderTemplateLibrary() {
+  const box = $('#templateLibrary'); box.innerHTML = '<div class="muted small-print">Loading templates...</div>'
+  try {
+    const templates = await window.hub.listTemplates(); box.innerHTML = ''
+    if (!templates.length) { box.appendChild(el('div', 'muted small-print', 'No document templates imported yet.')); return }
+    for (const item of templates) {
+      const phs = item.metadata?.placeholders || []
+      const reqs = item.metadata?.requiredFields || []
+      const row = el('div', 'skill-row')
+      row.innerHTML = `<div class="lm-head"><b>${esc(item.name)}</b><span class="skill-state">v${item.activeVersion || item.version} · ${esc(item.format.toUpperCase())}</span></div>
+        <p>${esc(item.description || 'No description')}</p>
+        <div class="lm-tags"><span>${esc(item.category)}</span><span>${item.versions.length} version${item.versions.length === 1 ? '' : 's'}</span><span>${esc(item.sha256.slice(0, 12))}</span>${phs.length ? `<span>${phs.length} placeholder${phs.length === 1 ? '' : 's'}</span>` : ''}${reqs.length ? `<span>${reqs.length} required</span>` : ''}</div>
+        <div class="lm-foot"></div>`
+      const foot = row.querySelector('.lm-foot')
+      if (['.docx', '.md', '.markdown', '.txt', '.csv', '.json'].includes(item.format.toLowerCase())) {
+        const pop = el('button', 'btn primary', 'Populate / fields')
+        pop.onclick = () => inspectTemplate(item.id)
+        foot.appendChild(pop)
+      }
+      if (item.versions.length > 1) {
+        const select = document.createElement('select'); select.setAttribute('aria-label', `Restore ${item.name} version`)
+        select.innerHTML = item.versions.map(v => `<option value="${v.version}" ${v.version === (item.activeVersion || item.version) ? 'selected' : ''}>Version ${v.version} · ${esc(new Date(v.importedAt).toLocaleDateString())}</option>`).join('')
+        const restore = el('button', 'btn', 'Restore version')
+        restore.onclick = async () => { try { const version = Number(select.value); if (version === (item.activeVersion || item.version)) return; await window.hub.restoreTemplate(item.id, version); toast(`Restored ${item.name} v${version}`); await renderTemplateLibrary() } catch (e) { toast(errText(e), 5000) } }
+        foot.append(select, restore)
+      }
+      box.appendChild(row)
+    }
+  } catch (e) { box.innerHTML = `<div class="error">${esc(errText(e))}</div>` }
+}
+
+async function inspectTemplate(id) {
+  const box = $('#templateDetail'); box.classList.remove('hidden')
+  box.innerHTML = '<div class="muted small-print">Scanning template placeholders...</div>'
+  try {
+    const t = await window.hub.inspectTemplate(id)
+    const keys = t.placeholderKeys || []
+    const reqSet = new Set(t.metadata?.requiredFields || [])
+    box.innerHTML = `<h3>${esc(t.name)} · v${t.version} (${esc(t.format.toUpperCase())})</h3>
+      <p class="muted small-print">Immutable source hash: <code>${esc(t.sha256.slice(0, 16))}</code>. Populating always creates a new file and leaves the template untouched.</p>
+      <label class="field"><span>Required fields (comma-separated)</span><div class="row"><input id="tplReqFields" value="${esc((t.metadata?.requiredFields || []).join(', '))}" placeholder="e.g. STUDY_TITLE, PI_NAME"><button class="btn" id="tplSaveMeta">Save metadata</button></div></label>
+      <h4>${keys.length ? `Populate ${keys.length} discovered placeholder${keys.length === 1 ? '' : 's'}` : 'No {{PLACEHOLDER}} tokens found in this template'}</h4>
+      <div id="tplFieldInputs">${keys.map(k => `<label class="field"><span><code>{{${esc(k)}}}</code>${reqSet.has(k) ? ' *' : ''}</span><input data-tpl-key="${esc(k)}" placeholder="Value for ${esc(k)}"></label>`).join('')}</div>
+      <div id="tplPopResult"></div>
+      <div class="row"><button class="btn" id="tplClose">Close</button><span class="spacer"></span><button class="btn primary" id="tplPopulateBtn">Populate &amp; save copy...</button></div>`
+    $('#tplClose').onclick = () => box.classList.add('hidden')
+    $('#tplSaveMeta').onclick = async () => {
+      try {
+        const requiredFields = $('#tplReqFields').value.split(',').map(s => s.trim()).filter(Boolean)
+        await window.hub.updateTemplate(id, { requiredFields })
+        toast('Template metadata saved')
+        await renderTemplateLibrary(); await inspectTemplate(id)
+      } catch (e) { toast(errText(e), 6000) }
+    }
+    $('#tplPopulateBtn').onclick = async () => {
+      const values = {}
+      box.querySelectorAll('input[data-tpl-key]').forEach(inp => { if (inp.value !== '') values[inp.dataset.tplKey] = inp.value })
+      try {
+        const res = await window.hub.populateTemplate({ id, version: t.version, values, defaultDir: effectiveNow().cwd })
+        if (!res) return
+        toast(`Created verified ${baseName(res.outputPath)}`)
+        const out = $('#tplPopResult'); out.innerHTML = ''
+        const card = el('div', 'mission-card', `<b>Verified output:</b> ${esc(res.outputPath)}<br><small class="muted">SHA-256 ${esc(res.outputSha256.slice(0, 16))} · ${res.bytes.toLocaleString()} bytes · 0 unresolved placeholders</small>`)
+        const row = el('div', 'row')
+        const o = el('button', 'btn', 'Open'); o.onclick = () => window.hub.openFile(res.outputPath)
+        const f = el('button', 'btn', 'Show in folder'); f.onclick = () => window.hub.revealFile(res.outputPath)
+        row.append(o, f); card.appendChild(row); out.appendChild(card)
+      } catch (e) { toast(errText(e), 7000) }
+    }
+  } catch (e) { box.innerHTML = `<div class="error">${esc(errText(e))}</div>` }
+}
+
+async function renderAgentManager() {
+  const box = $('#agentList'); box.innerHTML = '<div class="muted small-print">Loading agent contracts...</div>'
+  try {
+    const agents = await window.hub.listAgents()
+    box.innerHTML = ''
+    for (const a of agents) {
+      const row = el('div', 'lm')
+      row.innerHTML = `<div class="lm-head"><b>${esc(a.name)}</b><span class="lm-name">${esc(a.id)}</span><span class="skill-state">${esc(a.reviewPolicy?.riskLevel || 'low')} risk</span></div>
+        <p class="muted small-print">${esc(a.role)}</p>
+        <div class="lm-tags"><span>tools: ${a.allowedTools.length}</span>${a.skills.length ? `<span>skills: ${esc(a.skills.join(', '))}</span>` : ''}${a.permissions?.requiresCommandExecution ? '<span>requires command perm</span>' : ''}</div>
+        <div class="grid2">
+          <label class="field"><span>Preferred tier</span><select class="ag-tier"><option value="local-small">Local small</option><option value="local-strong">Local strong</option><option value="cloud">Cloud (when allowed)</option></select></label>
+          <label class="field"><span>Max calls / Max cloud calls</span><div class="row"><input class="ag-calls" type="number" min="0" placeholder="∞" value="${a.defaultBudget?.maxCalls ?? ''}"><input class="ag-cloud" type="number" min="0" placeholder="∞" value="${a.defaultBudget?.maxCloudCalls ?? ''}"></div></label>
+        </div>
+        <div class="lm-opts">
+          <label class="check-row"><input type="checkbox" class="ag-allow-cloud" ${a.escalationPolicy?.allowCloud !== false ? 'checked' : ''}> Allow cloud escalation (subject to project privacy)</label>
+          <label class="check-row"><input type="checkbox" class="ag-human" ${a.reviewPolicy?.humanApprovalRequired ? 'checked' : ''}> Require human approval gate</label>
+        </div>
+        <div class="lm-foot"><button class="btn ag-save">Save contract</button><button class="btn quiet-btn ag-reset">Reset default</button></div>`
+      row.querySelector('.ag-tier').value = a.preferredTier || 'local-strong'
+      row.querySelector('.ag-save').onclick = async () => {
+        try {
+          const maxCalls = row.querySelector('.ag-calls').value.trim()
+          const maxCloudCalls = row.querySelector('.ag-cloud').value.trim()
+          await window.hub.saveAgent(a.id, {
+            preferredTier: row.querySelector('.ag-tier').value,
+            escalationPolicy: { allowCloud: row.querySelector('.ag-allow-cloud').checked },
+            reviewPolicy: { humanApprovalRequired: row.querySelector('.ag-human').checked },
+            defaultBudget: { ...(maxCalls !== '' ? { maxCalls: Number(maxCalls) } : {}), ...(maxCloudCalls !== '' ? { maxCloudCalls: Number(maxCloudCalls) } : {}) },
+          })
+          toast(`Saved ${a.name} contract`)
+        } catch (e) { toast(errText(e), 6000) }
+      }
+      row.querySelector('.ag-reset').onclick = async () => {
+        await window.hub.resetAgent(a.id); toast(`Reset ${a.name} to default`); renderAgentManager()
+      }
+      box.appendChild(row)
+    }
+  } catch (e) { box.innerHTML = `<div class="error">${esc(errText(e))}</div>` }
+}
+
+function formatScienceSummary(env) {
+  const py = env.python || {}, r = env.R || {}
+  const okPkgs = Object.entries(py.packages || {}).filter(([, ok]) => ok).map(([n]) => `${n}${py.packageVersions?.[n] ? ' ' + py.packageVersions[n] : ''}`)
+  const badPkgs = Object.entries(py.packageErrors || {}).map(([n, err]) => `${n} (${err})`)
+  const pyLine = py.available
+    ? `Python (${py.source || 'configured'}): ${py.executable} · OK: ${okPkgs.join(', ') || 'none'}${badPkgs.length ? ` · Import errors: ${badPkgs.join('; ')}` : ''}`
+    : `Python unavailable: ${py.guidance}`
+  const rLine = r.available ? `R ${r.version} available` : `Rscript unavailable`
+  return `${pyLine} | ${rLine}`
+}
+
+// ---------- missions modal ----------
+const missionState = { defs: [], runs: [], selectedDef: null, selectedRunId: null, liveStream: {} }
+window.hub.onMissionProgress(async p => {
+  if ($('#missionsBack').classList.contains('on')) {
+    await refreshMissions()
+    if (missionState.selectedRunId === p.runId) showMissionRun(p.runId)
+  }
+})
+window.hub.onMissionStream(({ runId, text }) => {
+  missionState.liveStream[runId] = text
+  const pre = document.querySelector(`[data-mission-stream="${runId}"]`)
+  if (pre) { pre.textContent = text; pre.scrollTop = pre.scrollHeight }
+})
+
+async function openMissions() {
+  $('#missionsBack').classList.add('on')
+  await refreshMissions()
+  if (missionState.selectedRunId) showMissionRun(missionState.selectedRunId)
+  else if (missionState.defs[0]) showMissionDef(missionState.defs[0].id)
+  else showNewMissionEditor()
+}
+async function refreshMissions() {
+  ;[missionState.defs, missionState.runs] = await Promise.all([window.hub.missions(), window.hub.missionRuns()])
+  const defBox = $('#missionDefList'); defBox.innerHTML = ''
+  if (!missionState.defs.length) defBox.appendChild(el('div', 'muted small-print', 'No missions yet.'))
+  for (const d of missionState.defs) {
+    const b = el('button', missionState.selectedDef === d.id && !missionState.selectedRunId ? 'on' : '', `<span>${esc(d.name)}</span><span class="mission-badge">${d.steps}</span>`)
+    b.onclick = () => { missionState.selectedDef = d.id; missionState.selectedRunId = null; refreshMissions(); showMissionDef(d.id) }
+    defBox.appendChild(b)
+  }
+  const runBox = $('#missionRunList'); runBox.innerHTML = ''
+  if (!missionState.runs.length) runBox.appendChild(el('div', 'muted small-print', 'No runs yet.'))
+  for (const r of missionState.runs.slice(0, 20)) {
+    const b = el('button', missionState.selectedRunId === r.id ? 'on' : '', `<span>${esc(r.missionName || r.missionId)}</span><span class="mission-badge ${esc(r.status)}">${esc(r.status)}</span>`)
+    b.onclick = () => { missionState.selectedRunId = r.id; refreshMissions(); showMissionRun(r.id) }
+    runBox.appendChild(b)
+  }
+}
+async function showMissionDef(id) {
+  const body = $('#missionsBody'); body.innerHTML = '<div class="muted small-print">Loading workflow...</div>'
+  const [def, templates] = await Promise.all([window.hub.getMission(id), window.hub.listTemplates()])
+  if (!def) { body.innerHTML = '<p class="muted">Mission not found.</p>'; return }
+  const projOpts = '<option value="">No project (uses app defaults)</option>' + state.projects.map(p => `<option value="${esc(p.id)}">${esc(p.name)}${p.privacyPolicy === 'local-only' ? ' [Local only]' : ''}</option>`).join('')
+  const tplOpts = '<option value="">None (draft standalone)</option>' + templates.map(t => `<option value="${esc(t.id)}">${esc(t.name)} (${esc(t.format)}${t.metadata?.placeholders?.length ? ` · ${t.metadata.placeholders.length} fields` : ''})</option>`).join('')
+  body.innerHTML = `<div class="lm-head"><h3>${esc(def.name || id)}</h3><div>${def.domain ? `<span class="mission-badge">${esc(def.domain)}</span> ` : ''}${def.privacyLock === 'local-only' ? '<span class="mission-badge completed">local-only lock</span>' : ''}</div></div>
+    <p class="muted small-print">${esc(def.description || 'Multi-step agent workflow.')}</p>
+    <label class="field"><span>Project workspace (inherits folder, permissions, privacy policy, and budget)</span><select id="msProject">${projOpts}</select></label>
+    ${def.supportsTemplate ? `<label class="field"><span>Document template (optional — Quorum inspects placeholders at 0 tokens)</span><select id="msTemplate">${tplOpts}</select></label>` : ''}
+    <label class="field"><span>Describe what you want to build or analyze</span><textarea id="msInput" rows="4" placeholder="Enter study facts, protocol objectives, dataset goal, or semester syllabus updates..."></textarea></label>
+    <div class="row"><button class="btn primary" id="msRunBtn">Start guided workflow</button><button class="btn" id="msEditBtn">Edit JSON</button></div>
+    <h4>Steps (${def.steps.length})</h4>
+    ${def.steps.map((s, idx) => `<div class="mission-card"><h4>${idx + 1}. ${esc(s.name || `Step ${idx + 1}`)}${s.type === 'template_inspect' || s.type === 'template_populate' ? ' <span class="mission-badge">deterministic · 0 tokens</span>' : ''}${s.pauseForFeedbackAfter ? ' <span class="mission-badge needs-feedback">Asks for feedback</span>' : ''}${s.requireApproval ? ' <span class="mission-badge needs-approval">Human approval gate</span>' : ''}</h4>
+      <div class="lm-tags"><span>agent: ${esc(s.agent || 'orchestrator')}</span><span>model: ${esc(s.type && s.type !== 'model' ? 'deterministic' : (s.model || s.modelId || 'auto'))}</span>${s.outputKey ? `<span>output: {{${esc(s.outputKey)}}}</span>` : ''}</div>
+      <p class="muted small-print">${esc((s.prompt || s.instruction || (s.type === 'template_inspect' ? 'Scans template placeholders deterministically.' : s.type === 'template_populate' ? 'Populates template while preserving formatting and verifies 0 unresolved fields.' : '')).slice(0, 260))}</p></div>`).join('')}`
+  if (state.chat?.projectId) $('#msProject').value = state.chat.projectId
+  $('#msEditBtn').onclick = () => showNewMissionEditor(id, def)
+  $('#msRunBtn').onclick = async () => {
+    const input = $('#msInput').value.trim(), projectId = $('#msProject').value || null, templateId = $('#msTemplate')?.value || null
+    const btn = $('#msRunBtn'); btn.disabled = true; btn.textContent = 'Running...'
+    try {
+      const res = await window.hub.runMission(id, input, projectId, templateId)
+      missionState.selectedRunId = res.runId
+      await refreshMissions()
+      showMissionRun(res.runId)
+    } catch (e) {
+      toast(errText(e), 7000)
+      await refreshMissions()
+      if (missionState.runs[0]) { missionState.selectedRunId = missionState.runs[0].id; showMissionRun(missionState.runs[0].id) }
+    } finally { btn.disabled = false; btn.textContent = 'Start guided workflow' }
+  }
+}
+async function showMissionRun(runId) {
+  const body = $('#missionsBody')
+  const run = await window.hub.missionRun(runId)
+  if (!run) { body.innerHTML = '<p class="muted">Run not found.</p>'; return }
+  const proj = projectById(run.projectId)
+  const localLocked = run.privacyLock === 'local-only' || proj?.privacyPolicy === 'local-only'
+  const fb = run.pendingFeedback
+  body.innerHTML = `<div class="lm-head"><h3>${esc(run.missionName || run.missionId)}</h3><span class="mission-badge ${esc(run.status)}">${esc(run.status)}</span></div>
+    <p class="muted small-print">Run ${esc(run.id.slice(0, 12))}${proj ? ` · Project: ${esc(proj.name)}` : ''}${localLocked ? ' · Local-only locked' : ''} · Updated ${new Date(run.updatedAt).toLocaleString()}</p>
+    ${run.error ? `<div class="error">${esc(run.error)}</div>` : ''}
+    <div id="msRunActions" class="row"></div>
+    ${run.status === 'needs-feedback' && fb ? `<div class="feedback-box">
+      <h4>Feedback requested · Step ${fb.stepNumber}: ${esc(fb.stepName)}</h4>
+      <p class="small-print">${esc(fb.prompt || '')}</p>
+      ${fb.draftPreview ? `<details open><summary>Proposed outline / clarifying questions</summary><div class="mission-stream">${esc(fb.draftPreview)}</div></details>` : ''}
+      ${(fb.fields || []).length ? `<div id="msFbFields">${fb.fields.map(f => `<label class="field"><span><code>{{${esc(f.key)}}}</code>${f.required ? ' *' : ''}</span><input data-ms-field="${esc(f.key)}" value="${esc(f.value || '')}" placeholder="Value for ${esc(f.key)}"></label>`).join('')}</div>` : ''}
+      <label class="field"><span>Your answers, edits, or instructions for the next step</span><textarea id="msFbText" rows="4" placeholder="Answer the questions above or tell Quorum what to adjust..."></textarea></label>
+      ${fb.canEscalate && !localLocked ? '<label class="check-row"><input type="checkbox" id="msFbEscalate"> Escalate ONLY the next step to a cloud model (automatically returns to free local afterward)</label>' : ''}
+      <div class="row"><button class="btn primary" id="msSubmitFbBtn">Submit feedback &amp; continue</button></div>
+    </div>` : ''}
+    ${run.status === 'needs-approval' && run.pendingApproval ? `<div class="approval-box"><b>Human approval required before Step ${run.pendingApproval.stepNumber}: ${esc(run.pendingApproval.stepName)}</b><p class="small-print">${esc(run.pendingApproval.reason)}</p>${run.pendingApproval.canEscalate && !localLocked ? '<label class="check-row"><input type="checkbox" id="msApproveEscalate"> Escalate ONLY this step to a cloud model (returns to local afterward)</label>' : ''}<button class="btn primary" id="msApproveBtn">Approve &amp; continue</button></div>` : ''}
+    ${run.status === 'running' ? `<h4>Live output</h4><pre class="mission-stream" data-mission-stream="${esc(run.id)}">${esc(missionState.liveStream[run.id] || 'Waiting for model output...')}</pre>` : ''}
+    <h4>Completed steps (${(run.history || []).length})</h4>
+    <div id="msRunSteps"></div>`
+  const act = $('#msRunActions')
+  if (run.status === 'running') {
+    const cancel = el('button', 'btn danger', 'Pause / stop run')
+    cancel.onclick = async () => { await window.hub.cancelMission(run.id); toast('Pause requested') }
+    act.appendChild(cancel)
+  } else if (['paused', 'failed'].includes(run.status)) {
+    const resume = el('button', 'btn primary', 'Resume run')
+    resume.onclick = async () => {
+      resume.disabled = true
+      try { await window.hub.resumeMission(run.id); await refreshMissions(); showMissionRun(run.id) }
+      catch (e) { toast(errText(e), 7000); await refreshMissions(); showMissionRun(run.id) }
+    }
+    act.appendChild(resume)
+  }
+  $('#msSubmitFbBtn')?.addEventListener('click', async () => {
+    const btn = $('#msSubmitFbBtn'); btn.disabled = true; btn.textContent = 'Continuing...'
+    const fields = {}
+    body.querySelectorAll('input[data-ms-field]').forEach(inp => { if (inp.value.trim() !== '') fields[inp.dataset.msField] = inp.value })
+    try {
+      await window.hub.submitMissionFeedback(run.id, {
+        feedback: $('#msFbText')?.value || '',
+        fields,
+        escalateNextStep: !!$('#msFbEscalate')?.checked,
+      })
+      await refreshMissions(); showMissionRun(run.id)
+    } catch (e) { toast(errText(e), 7000); await refreshMissions(); showMissionRun(run.id) }
+  })
+  $('#msApproveBtn')?.addEventListener('click', async () => {
+    try { await window.hub.approveMission(run.id, !!$('#msApproveEscalate')?.checked); await refreshMissions(); showMissionRun(run.id) }
+    catch (e) { toast(errText(e), 7000); await refreshMissions(); showMissionRun(run.id) }
+  })
+  const stepsBox = $('#msRunSteps')
+  if (!(run.history || []).length) stepsBox.appendChild(el('p', 'muted small-print', 'No completed steps yet.'))
+  for (const h of run.history || []) {
+    const card = el('div', 'mission-card')
+    const usageTxt = h.model === 'deterministic' ? '0 tokens (deterministic)' : (h.usage?.providerReported ? `${(h.usage.promptTokens || 0) + (h.usage.completionTokens || 0)} reported tokens` : 'usage unmeasured')
+    const contractIssues = h.validation?.contract?.issues || []
+    card.innerHTML = `<div class="lm-head"><h4>${esc(h.step)}</h4><span class="muted small-print">${esc(h.agent || 'orchestrator')} · ${esc(h.model)}</span></div>
+      ${h.modelReason ? `<p class="muted small-print">Routing: ${esc(h.modelReason)}</p>` : ''}
+      <div class="lm-tags"><span>${esc(usageTxt)}</span>${h.validation?.usedCloud ? '<span>cloud step</span>' : ''}${h.validation?.deescalatedFromCloud ? '<span>returned to local</span>' : ''}${h.validation?.privacyPolicy ? `<span>privacy: ${esc(h.validation.privacyPolicy)}</span>` : ''}${h.validation?.contract?.humanApprovalRequired ? '<span>human review required</span>' : ''}${contractIssues.length ? `<span style="color:var(--danger)">contract warnings: ${contractIssues.length}</span>` : ''}</div>
+      ${contractIssues.length ? `<p class="small-print" style="color:var(--danger)">${esc(contractIssues.join(' '))}</p>` : ''}
+      <details><summary>Step output (${(h.output || '').length.toLocaleString()} chars)</summary><pre class="mission-stream">${esc(h.output || '')}</pre></details>`
+    const arts = h.verifiedArtifacts || (h.artifacts || []).map(p => ({ path: p, exists: true }))
+    if (arts.length) {
+      const chips = el('div', 'out-files')
+      for (const a of arts) {
+        const chip = el('span', 'file-chip out', `${ICON.file}<span title="${esc(a.path)}">${esc(baseName(a.path))}${a.sha256 ? ` (${esc(a.sha256.slice(0, 8))})` : ''}</span>`)
+        const o = el('button', '', ICON.open); o.title = 'Open'; o.onclick = () => window.hub.openFile(a.path)
+        const f = el('button', '', ICON.folder); f.title = 'Show in folder'; f.onclick = () => window.hub.revealFile(a.path)
+        chip.append(o, f); chips.appendChild(chip)
+      }
+      card.appendChild(chips)
+    }
+    stepsBox.appendChild(card)
+  }
+}
+
+// ---------- Teaching Suite UI (Local-only Syllabus Reviser & Rubric Grader) ----------
+let syllabusFile = null
+function showSyllabusReviser() {
+  missionState.selectedDef = null; missionState.selectedRunId = null
+  const body = $('#missionsBody')
+  body.innerHTML = `<div class="lm-head"><h3>Syllabus Reviser (.docx)</h3><span class="mission-badge completed">local-only · formatting preserved</span></div>
+    <p class="muted small-print">Scan an existing Word syllabus to detect term names, dates, and policy headings (0 tokens), then apply exact formatting-preserving replacements with a verified backup.</p>
+    <div class="row"><input id="sylPath" readonly value="${esc(syllabusFile || '')}" placeholder="Choose a Word .docx syllabus..."><button class="btn" id="sylPickBtn">Choose .docx...</button><button class="btn primary" id="sylScanBtn">Scan syllabus</button></div>
+    <div id="sylScanOut"></div>`
+  $('#sylPickBtn').onclick = async () => { const f = await window.hub.pickDocx(); if (f) { syllabusFile = f; $('#sylPath').value = f } }
+  $('#sylScanBtn').onclick = async () => {
+    const file = $('#sylPath').value.trim()
+    if (!file) { toast('Choose a .docx syllabus first'); return }
+    try {
+      const info = await window.hub.scanSyllabus(file)
+      const out = $('#sylScanOut')
+      out.innerHTML = `<div class="mission-card"><h4>Detected in ${esc(baseName(info.path))} (${info.paragraphCount} paragraphs)</h4>
+        <div class="lm-tags">${info.detectedTerms.map(t => `<span>term: ${esc(t)}</span>`).join('') || '<span>no term detected</span>'}${info.detectedDates.length ? `<span>${info.detectedDates.length} dates found</span>` : ''}</div>
+        <details><summary>Detected policy headings &amp; preview</summary><pre class="mission-stream">${esc(info.detectedPolicyHeadings.concat(['---'], info.preview.slice(0, 15)).join('\n'))}</pre></details>
+      </div>
+      <h4>Targeted formatting-preserving replacements</h4>
+      <div id="sylPairs"></div>
+      <div class="row"><button class="btn" id="sylAddPair">+ Add replacement</button><span class="spacer"></span><button class="btn primary" id="sylApplyBtn">Apply revisions (creates backup)</button></div>
+      <div id="sylApplyOut"></div>`
+      const pairs = $('#sylPairs')
+      const addPair = (find = '', rep = '') => {
+        const row = el('div', 'syllabus-pair', `<input class="syl-find" value="${esc(find)}" placeholder="Exact text to replace (e.g. Fall 2025)"><input class="syl-rep" value="${esc(rep)}" placeholder="Replacement text (e.g. Spring 2026)"><button class="icon-btn" title="Remove">${ICON.x}</button>`)
+        row.querySelector('button').onclick = () => row.remove()
+        pairs.appendChild(row)
+      }
+      if (info.detectedTerms.length) info.detectedTerms.forEach(t => addPair(t, ''))
+      else addPair('', '')
+      $('#sylAddPair').onclick = () => addPair('', '')
+      $('#sylApplyBtn').onclick = async () => {
+        const replacements = [...pairs.querySelectorAll('.syllabus-pair')].map(r => ({ find: r.querySelector('.syl-find').value, replace: r.querySelector('.syl-rep').value })).filter(r => r.find && r.replace)
+        if (!replacements.length) { toast('Enter at least one find/replace pair'); return }
+        try {
+          const res = await window.hub.applySyllabus(file, replacements, [])
+          toast('Syllabus updated with verified backup')
+          const card = el('div', 'mission-card', `<b>Verified syllabus update</b><br><small class="muted">Backup saved: ${esc(res.backups[0] || '')}</small>`)
+          const btns = el('div', 'row')
+          const o = el('button', 'btn', 'Open updated DOCX'); o.onclick = () => window.hub.openFile(res.path)
+          const f = el('button', 'btn', 'Show in folder'); f.onclick = () => window.hub.revealFile(res.path)
+          btns.append(o, f); card.appendChild(btns)
+          $('#sylApplyOut').innerHTML = ''; $('#sylApplyOut').appendChild(card)
+        } catch (e) { toast(errText(e), 7000) }
+      }
+    } catch (e) { toast(errText(e), 7000) }
+  }
+}
+
+window.hub.onTeachingProgress(({ current, total, studentId }) => {
+  const elStatus = $('#graderStatus')
+  if (elStatus) elStatus.textContent = `Evaluating locally (${current}/${total}): ${studentId}...`
+})
+
+function showRubricGrader() {
+  missionState.selectedDef = null; missionState.selectedRunId = null
+  const locals = realModels().filter(m => m.kind === 'ollama')
+  const body = $('#missionsBody')
+  body.innerHTML = `<div class="lm-head"><h3>Rubric-Assisted Grader</h3><span class="mission-badge completed">strictly local-only · instructor sign-off required</span></div>
+    <p class="muted small-print">Student submissions never leave this computer. Quorum evaluates each file (.txt, .md, .docx, .pdf) against your rubric using a local Ollama model, computes totals deterministically, and exports a draft CSV + Markdown review packet for your final grading approval.</p>
+    <label class="field"><span>Assignment name</span><input id="grName" placeholder="e.g. Lab 3 - Cardiovascular Physiology Report"></label>
+    <label class="field"><span>Local student submissions folder</span><div class="row"><input id="grFolder" readonly placeholder="Choose folder containing student files..."><button class="btn" id="grPickFolder">Choose folder...</button></div></label>
+    <label class="field"><span>Local Ollama model (cloud models are blocked for student grading)</span><select id="grModel">${locals.map(m => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('') || '<option value="">No local Ollama model installed</option>'}</select></label>
+    <label class="field"><span>Rubric (Markdown table, bullets like "- Accuracy (10 pts): ...", or JSON)</span><textarea id="grRubric" rows="6" placeholder="- Physiological accuracy (20 pts): Correctly explains Frank-Starling mechanism and preload.\n- Data interpretation (15 pts): Accurately interprets HR and stroke volume trends.\n- Clarity and citations (5 pts): Clear scientific writing."></textarea></label>
+    <div class="row"><button class="btn primary" id="grRunBtn" ${locals.length ? '' : 'disabled'}>Draft local grading packet</button><span class="muted small-print" id="graderStatus"></span></div>
+    <div id="grResult"></div>`
+  $('#grPickFolder').onclick = async () => { const d = await window.hub.pickFolder(); if (d) $('#grFolder').value = d }
+  $('#grRunBtn').onclick = async () => {
+    const folder = $('#grFolder').value.trim(), rubricText = $('#grRubric').value.trim(), assignmentName = $('#grName').value.trim() || 'Assignment', modelId = $('#grModel').value
+    if (!folder || !rubricText) { toast('Choose a submissions folder and paste your rubric'); return }
+    const btn = $('#grRunBtn'); btn.disabled = true; $('#graderStatus').textContent = 'Starting local rubric evaluation...'
+    try {
+      const res = await window.hub.gradeFolder({ folder, rubricText, assignmentName, modelId })
+      $('#graderStatus').textContent = `Finished ${res.submissionCount} submissions locally. Review packet ready.`
+      const out = $('#grResult'); out.innerHTML = ''
+      const card = el('div', 'mission-card', `<h4>Draft review packet ready (${res.submissionCount} students · Instructor approval required)</h4>
+        <p class="muted small-print">CSV: ${esc(baseName(res.csvPath))} · Markdown: ${esc(baseName(res.mdPath))}</p>
+        <table class="usage"><thead><tr><th>Student</th><th>Draft total</th><th>Flags</th></tr></thead><tbody>${res.results.map(r => `<tr><td>${esc(r.studentId)}</td><td>${r.suggestedTotal} / ${r.totalMaxPoints} (${r.suggestedPercent}%)</td><td>${esc(r.flagsForInstructor.join('; ') || 'None')}</td></tr>`).join('')}</tbody></table>`)
+      const row = el('div', 'row')
+      const oCsv = el('button', 'btn primary', 'Open Gradebook CSV'); oCsv.onclick = () => window.hub.openFile(res.csvPath)
+      const oMd = el('button', 'btn', 'Open Feedback Markdown'); oMd.onclick = () => window.hub.openFile(res.mdPath)
+      const f = el('button', 'btn', 'Show in folder'); f.onclick = () => window.hub.revealFile(res.csvPath)
+      row.append(oCsv, oMd, f); card.appendChild(row); out.appendChild(card)
+    } catch (e) { $('#graderStatus').textContent = errText(e); toast(errText(e), 7000) }
+    finally { btn.disabled = false }
+  }
+}
+
+// ---------- GitHub skill browser & update sync ----------
+async function browseGitHubSkills() {
+  const box = $('#skillGitHubBrowser'); box.classList.remove('hidden')
+  box.innerHTML = '<div class="muted small-print">Scanning GitHub repositories for SKILL.md files (read-only, nothing executed)...</div>'
+  try {
+    const owner = $('#skillBrowseOwner').value.trim()
+    const items = await window.hub.discoverGitHubSkills(owner)
+    box.innerHTML = ''
+    if (!items.length) { box.appendChild(el('div', 'muted small-print', 'No repositories containing SKILL.md were found.')); return }
+    for (const s of items) {
+      const row = el('div', 'skill-row')
+      row.innerHTML = `<div class="lm-head"><b>${esc(s.displayName)}</b><span class="skill-state">${s.installed ? 'Installed' : 'Not imported'}${s.private ? ' · private' : ''}</span></div>
+        <p>${esc(s.description || s.repository)}</p>
+        <div class="lm-tags"><span>${esc(s.repository)}</span>${s.skillPath ? `<span>${esc(s.skillPath)}</span>` : ''}<span>branch: ${esc(s.defaultBranch)}</span></div>
+        <div class="lm-foot"></div>`
+      const foot = row.querySelector('.lm-foot')
+      const btn = el('button', 'btn primary', s.installed ? 'Reimport latest commit' : 'Import (review required)')
+      btn.onclick = async () => {
+        btn.disabled = true; btn.textContent = 'Importing...'
+        try {
+          const imported = await window.hub.importSkillFromGitHub(s.repository, s.defaultBranch, s.skillPath)
+          toast(`Imported ${imported.name}. Review before enabling.`)
+          await refreshSkills(); await renderSkillManager(); await inspectSkill(imported.id)
+        } catch (e) { toast(errText(e), 7000) } finally { btn.disabled = false; btn.textContent = s.installed ? 'Reimport latest commit' : 'Import (review required)' }
+      }
+      foot.appendChild(btn); box.appendChild(row)
+    }
+  } catch (e) { box.innerHTML = `<div class="error">${esc(errText(e))}</div>` }
+}
+
+async function checkSkillUpdates() {
+  const box = $('#skillGitHubBrowser'); box.classList.remove('hidden')
+  box.innerHTML = '<div class="muted small-print">Checking remote GitHub commits for installed skills...</div>'
+  try {
+    const items = await window.hub.checkSkillUpdates()
+    box.innerHTML = ''
+    if (!items.length) { box.appendChild(el('div', 'muted small-print', 'No GitHub-imported skills installed yet.')); return }
+    for (const u of items) {
+      const row = el('div', 'skill-row')
+      const stateText = u.error ? `Error: ${u.error}` : u.updateAvailable ? 'Update available' : 'Up to date'
+      row.innerHTML = `<div class="lm-head"><b>${esc(u.name)}</b><span class="skill-state">${esc(stateText)}</span></div>
+        <p>${esc(u.repository)}${u.latestMessage ? ` · Latest: ${esc(u.latestMessage)}` : ''}</p>
+        <div class="lm-tags"><span>installed: ${esc((u.installedCommit || 'unknown').slice(0, 10))}</span>${u.latestCommit ? `<span>remote: ${esc(u.latestCommit.slice(0, 10))}</span>` : ''}</div>
+        <div class="lm-foot"></div>`
+      if (u.updateAvailable) {
+        const btn = el('button', 'btn primary', 'Install update (review required)')
+        btn.onclick = async () => {
+          btn.disabled = true; btn.textContent = 'Updating...'
+          try {
+            const imported = await window.hub.importSkillFromGitHub(u.repository, u.ref, u.skillPath)
+            toast(`Installed ${imported.name} at ${imported.version.slice(0, 10)}. Review before enabling.`)
+            await refreshSkills(); await renderSkillManager(); await inspectSkill(imported.id)
+          } catch (e) { toast(errText(e), 7000) } finally { btn.disabled = false }
+        }
+        row.querySelector('.lm-foot').appendChild(btn)
+      }
+      box.appendChild(row)
+    }
+  } catch (e) { box.innerHTML = `<div class="error">${esc(errText(e))}</div>` }
+}
+function showNewMissionEditor(editId = '', existingDef = null) {
+  const sample = existingDef || {
+    name: 'Local-First Draft & Review',
+    description: 'Draft from supplied facts locally, pause for human approval, then independently review.',
+    steps: [
+      { name: 'Draft', agent: 'scientific-writer', model: 'auto', prompt: 'Draft a concise structured summary for: {{input}}', outputKey: 'draft' },
+      { name: 'Independent Review', agent: 'quality-reviewer', model: 'auto', requireApproval: true, approvalReason: 'Review draft before final QA step.', prompt: 'Audit this draft for unsupported claims or missing details:\n{{draft}}', outputKey: 'review' },
+    ],
+  }
+  const body = $('#missionsBody')
+  body.innerHTML = `<h3>${editId ? `Edit mission: ${esc(editId)}` : 'New mission'}</h3>
+    <label class="field"><span>Mission ID (letters, digits, dashes, underscores)</span><input id="msEditId" value="${esc(editId || 'local-draft-review')}" ${editId ? 'readonly' : ''}></label>
+    <label class="field"><span>Mission JSON definition</span><textarea id="msEditJson" rows="16" spellcheck="false" style="font-family:var(--mono)">${esc(JSON.stringify(sample, null, 2))}</textarea></label>
+    <div class="row"><button class="btn primary" id="msSaveDef">Save mission</button></div>`
+  $('#msSaveDef').onclick = async () => {
+    try {
+      const id = $('#msEditId').value.trim()
+      const def = JSON.parse($('#msEditJson').value)
+      await window.hub.saveMission(id, def)
+      toast(`Saved mission "${def.name || id}"`)
+      missionState.selectedDef = id; missionState.selectedRunId = null
+      await refreshMissions(); showMissionDef(id)
+    } catch (e) { toast(errText(e), 7000) }
+  }
+}
+async function inspectSkill(id) {
+  const box = $('#skillDetail'); box.classList.remove('hidden'); box.innerHTML = '<div class="muted small-print">Inspecting files and script warnings...</div>'
+  try {
+    const s = await window.hub.inspectSkill(id)
+    const textFiles = s.files.filter(f => /\.(md|txt|py|r|js|mjs|cjs|sh|ps1|json|ya?ml|toml|ini|csv)$/i.test(f))
+    box.innerHTML = `<h3>${esc(s.name)} · ${esc(s.version.slice(0, 12))}</h3>
+      <p>${esc(s.source)}${s.sourceCommit ? ` · commit ${esc(s.sourceCommit)}` : ''}${s.license ? ` · ${esc(s.license)}` : ''}</p>
+      <p>${esc(s.totalBytes.toLocaleString())} bytes · ${s.files.length} files. Import does not run scripts or install dependencies.</p>
+      <h4>Compatibility</h4><ul>${Object.entries(s.compatibility || {}).filter(([k,v]) => typeof v === 'string').map(([k,v]) => `<li><b>${esc(k)}:</b> ${esc(v)}</li>`).join('')}</ul>
+      <h4>Dependencies</h4><p>${s.dependencies.length ? s.dependencies.map(esc).join(', ') : 'No recognized dependency manifest.'}</p>
+      <h4>Static review warnings</h4>${s.warnings.length ? `<ul>${s.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : '<p>No flagged patterns found. This is not a security guarantee.</p>'}
+      <h4>Files</h4><details><summary>Show ${s.files.length} paths</summary><pre>${esc(s.files.join('\n'))}</pre></details>
+      <div class="row"><select id="skillPreviewFile">${textFiles.map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join('')}</select><button class="btn" id="skillPreviewButton" ${textFiles.length ? '' : 'disabled'}>Preview selected file</button></div>
+      <pre id="skillFilePreview" class="skill-preview hidden"></pre>
+      <div class="row"><button class="btn" id="skillCloseDetails">Close</button>${s.reviewed ? '' : '<button class="btn primary" id="skillMarkReviewed">I reviewed this version</button>'}${s.versions.findIndex(v => v.version === s.version) > 0 ? '<button class="btn" id="skillRollback">Roll back one version</button>' : ''}</div>`
+    $('#skillCloseDetails').onclick = () => box.classList.add('hidden')
+    $('#skillPreviewButton').onclick = async () => {
+      try { const text = await window.hub.previewSkillFile(id, $('#skillPreviewFile').value); const pre = $('#skillFilePreview'); pre.textContent = text; pre.classList.remove('hidden') }
+      catch (e) { toast(errText(e), 5000) }
+    }
+    $('#skillMarkReviewed')?.addEventListener('click', async () => {
+      try { await window.hub.reviewSkill(id, s.version, true); toast('Skill version marked reviewed'); await refreshSkills(); await inspectSkill(id) }
+      catch (e) { toast(errText(e), 5000) }
+    })
+    $('#skillRollback')?.addEventListener('click', async () => {
+      try { await window.hub.rollbackSkill(id); toast('Restored the previous skill version'); await refreshSkills(); await inspectSkill(id) }
+      catch (e) { toast(errText(e), 5000) }
+    })
+  } catch (e) { box.innerHTML = `<div class="error">${esc(errText(e))}</div>` }
+}
+async function importGitHubSkill() {
+  const repository = $('#skillRepo').value.trim()
+  if (!repository) { toast('Enter a GitHub repository as owner/name'); return }
+  const button = $('#skillImportGithub'); button.disabled = true; button.textContent = 'Importing...'
+  try {
+    const result = await window.hub.importSkillFromGitHub(repository, $('#skillRef').value.trim(), $('#skillPath').value.trim())
+    if (!result) return
+    toast(`Imported ${result.name} at ${result.version.slice(0, 12)}. Review it before enabling.`)
+    await refreshSkills(); await renderSkillManager(); await inspectSkill(result.id)
+  } catch (e) { toast(errText(e), 7000) }
+  finally { button.disabled = false; button.textContent = 'Import from GitHub' }
 }
 const pullState = {}
 window.hub.onPull(p => {
@@ -1007,7 +1626,38 @@ function renderAutoSettings() {
   $('#setAutoCode').innerHTML = '<option value="">None</option>' + opts; $('#setAutoCode').value = s.autoCodeModel || ''
   $('#setAutoCloud').value = s.autoCloud || 'chat'
   $('#setAutoCheck').checked = s.autoCheck !== false
+  $('#setAutoTitle').checked = s.autoTitle !== false
   $('#setAutoMinutes').value = s.autoMinutes ?? 3
+  const budget = s.resourceBudget || {}
+  $('#setBudgetCalls').value = budget.maxCalls ?? ''; $('#setBudgetTokens').value = budget.maxTokens ?? ''
+  $('#setBudgetCloudCalls').value = budget.maxCloudCalls ?? ''; $('#setBudgetCost').value = budget.maxCostUsd ?? ''
+  $('#setModelRates').value = JSON.stringify(budget.modelRates || {}, null, 2)
+}
+
+function readBudgetFields(prefix) {
+  const budget = {}
+  for (const [key, suffix] of [['maxCalls', 'Calls'], ['maxTokens', 'Tokens'], ['maxCloudCalls', 'CloudCalls'], ['maxCostUsd', 'Cost']]) {
+    const raw = $(`#${prefix}${suffix}`).value.trim()
+    if (raw !== '') {
+      const value = Number(raw)
+      if (!Number.isFinite(value) || value < 0) throw new Error(`${key} must be a nonnegative number`)
+      budget[key] = value
+    }
+  }
+  return budget
+}
+
+function readTaskResourceBudget() {
+  const budget = readBudgetFields('setBudget')
+  let rates
+  try { rates = JSON.parse($('#setModelRates').value || '{}') } catch { throw new Error('Model price estimates must be valid JSON') }
+  if (!rates || typeof rates !== 'object' || Array.isArray(rates)) throw new Error('Model price estimates must be a JSON object keyed by model id')
+  for (const [id, rate] of Object.entries(rates)) {
+    if (!id || !rate || !Number.isFinite(Number(rate.inputPer1k)) || !Number.isFinite(Number(rate.outputPer1k)) || Number(rate.inputPer1k) < 0 || Number(rate.outputPer1k) < 0) throw new Error(`Invalid input/output rates for ${id}`)
+    rates[id] = { inputPer1k: Number(rate.inputPer1k), outputPer1k: Number(rate.outputPer1k) }
+  }
+  if (Object.keys(rates).length) budget.modelRates = rates
+  return budget
 }
 
 // ---------- slides settings ----------
@@ -1233,8 +1883,17 @@ function wire() {
     if (files.length) { e.preventDefault(); state.files.push(...files.filter(p => !state.files.includes(p))); renderComposer() }
   })
   $('#send').onclick = submit
+  $('#pauseBtn').onclick = () => { if (state.chat && runningChats.has(state.chat.id)) window.hub.pause(state.chat.id) }
+  $('#openMissions').onclick = openMissions
+  $('#closeMissions').onclick = () => $('#missionsBack').classList.remove('on')
+  $('#missionNewBtn').onclick = () => showNewMissionEditor()
+  $('#toolSyllabusBtn').onclick = showSyllabusReviser
+  $('#toolGraderBtn').onclick = showRubricGrader
+  $('#returnAutoChip').onclick = () => { setModel('auto'); toast('Returned to Auto (local-first)') }
   $('#newChat').onclick = () => newChat()
   $('#attach').onclick = async () => { const f = await window.hub.pickFiles(); state.files.push(...f.filter(p => !state.files.includes(p))); renderComposer() }
+  $('#bookSources').onclick = async () => { const f = await window.hub.pickTeachingFiles('books'); state.files.push(...f.filter(p => !state.files.includes(p))); renderComposer() }
+  $('#courseSources').onclick = async () => { const f = await window.hub.pickTeachingFiles('course'); state.files.push(...f.filter(p => !state.files.includes(p))); renderComposer() }
   $('#slashBtn').onclick = e => { e.stopPropagation(); openSlash('', true) }
   $('#modelPill').onclick = e => { e.stopPropagation(); openModelMenu($('#modelPill')) }
   $('#quorumToggle').onclick = e => { e.stopPropagation(); if (!state.quorumOn) setQuorum(true); openQuorumMenu($('#quorumToggle')) }
@@ -1259,6 +1918,32 @@ function wire() {
   $('#pjCancel').onclick = () => $('#projectBack').classList.remove('on')
   $('#pjSave').onclick = saveProject
   $('#pjPickCwd').onclick = async () => { const d = await window.hub.pickFolder(); if (d) $('#pjCwd').value = d }
+  $('#pjPickVenv').onclick = async () => { const d = await window.hub.pickFolder(); if (d) $('#pjPythonVenv').value = d }
+  $('#pjCheckSci').onclick = async () => {
+    $('#pjSciStatus').textContent = 'Checking Python and R packages...'
+    try {
+      const env = await window.hub.discoverScience({ workspaceRoot: $('#pjCwd').value || state.settings.defaultCwd, projectVenv: $('#pjPythonVenv').value.trim() || null })
+      $('#pjSciStatus').textContent = formatScienceSummary(env)
+    } catch (e) { $('#pjSciStatus').textContent = errText(e) }
+  }
+  $('#pjCreateVenv').onclick = async () => {
+    const cwd = $('#pjCwd').value.trim()
+    if (!cwd) { toast('Choose a project folder first'); return }
+    $('#pjSciStatus').textContent = 'Creating .venv in project folder...'
+    try {
+      const res = await window.hub.createProjectVenv({ workspaceRoot: cwd })
+      $('#pjPythonVenv').value = res.venvDir
+      $('#pjSciStatus').textContent = `${res.created ? 'Created' : 'Found existing'} ${res.venvDir}. ${formatScienceSummary(res.environment)}`
+      toast(res.created ? 'Created project .venv' : 'Using existing project .venv')
+    } catch (e) { $('#pjSciStatus').textContent = errText(e); toast(errText(e), 6000) }
+  }
+  $('#pjResetBudget').onclick = async () => {
+    if (!editingProject?.id || !confirm('Reset recorded cumulative budget usage for this project?')) return
+    editingProject = await window.hub.resetProjectBudget(editingProject.id)
+    $('#pjBudgetUsage').textContent = 'Usage reset to 0.'
+    $('#pjResetBudget').classList.add('hidden')
+    await refreshChats()
+  }
   $('#pjDelete').onclick = async () => {
     if (!editingProject?.id || !confirm(`Delete the project "${editingProject.name}"? Its chats are kept and move out of the project.`)) return
     await window.hub.deleteProject(editingProject.id)
@@ -1268,12 +1953,42 @@ function wire() {
   $('#openSettings').onclick = () => openSettings()
   $('#closeSettings').onclick = () => $('#settingsBack').classList.remove('on')
   document.querySelectorAll('#settingsTabs button').forEach(b => { b.onclick = () => { $('#settingsSearch').value = ''; searchSettings(''); showTab(b.dataset.tab) } })
-  for (const id of ['settingsBack', 'chatSettingsBack', 'projectBack']) $('#' + id).addEventListener('mousedown', e => { if (e.target.id === id) $('#' + id).classList.remove('on') })
+  $('#skillImportGithub').onclick = importGitHubSkill
+  $('#skillBrowseGitHub').onclick = browseGitHubSkills
+  $('#skillCheckUpdates').onclick = checkSkillUpdates
+  $('#templateImport').onclick = async () => {
+    const button = $('#templateImport'); button.disabled = true
+    try {
+      const item = await window.hub.importTemplate({ name: $('#templateName').value.trim(), category: $('#templateCategory').value.trim() })
+      if (!item) return
+      $('#templateName').value = ''; toast(`Imported ${item.name} as version ${item.version}. Original left unchanged.`); await renderTemplateLibrary()
+    } catch (e) { toast(errText(e), 7000) } finally { button.disabled = false }
+  }
+  $('#skillImportFolder').onclick = async () => {
+    const button = $('#skillImportFolder'); button.disabled = true
+    try {
+      const result = await window.hub.importSkillFromFolder()
+      if (!result) return
+      toast(`Imported ${result.name}. Review it before enabling.`)
+      await refreshSkills(); await renderSkillManager(); await inspectSkill(result.id)
+    } catch (e) { toast(errText(e), 7000) } finally { button.disabled = false }
+  }
+  $('#skillImportZip').onclick = async () => {
+    const button = $('#skillImportZip'); button.disabled = true
+    try {
+      const result = await window.hub.importSkillFromZip()
+      if (!result) return
+      toast(`Imported ${result.name}. Review it before enabling.`)
+      await refreshSkills(); await renderSkillManager(); await inspectSkill(result.id)
+    } catch (e) { toast(errText(e), 7000) } finally { button.disabled = false }
+  }
+  for (const id of ['settingsBack', 'chatSettingsBack', 'projectBack', 'missionsBack']) $('#' + id).addEventListener('mousedown', e => { if (e.target.id === id) $('#' + id).classList.remove('on') })
   $('#setModel').onchange = e => saveSetting({ defaultModel: e.target.value })
   $('#setPermission').onchange = e => saveSetting({ permission: e.target.value })
   $('#setTheme').onchange = e => saveSetting({ theme: e.target.value })
   $('#setSize').onchange = e => saveSetting({ fontSize: e.target.value })
   $('#setSendKey').onchange = e => saveSetting({ sendKey: e.target.value })
+  $('#setInputNotifications').onchange = e => saveSetting({ inputNotifications: e.target.checked })
   $('#pickCwd').onclick = async () => { const d = await window.hub.pickFolder(); if (d) { await saveSetting({ defaultCwd: d }); $('#setCwd').value = d } }
   $('#setName').onchange = e => saveSetting({ displayName: e.target.value.trim() }).then(() => !state.chat && renderThread())
   $('#setAbout').onchange = e => saveSetting({ aboutMe: e.target.value })
@@ -1289,6 +2004,11 @@ function wire() {
   $('#setDeckMinutes').onchange = e => saveSetting({ deckMinutes: +e.target.value || 12 })
   $('#setDeckDir').onchange = e => saveSetting({ deckPrepDir: e.target.value.trim() }).then(renderSlidesSettings)
   $('#setPython').onchange = e => saveSetting({ pythonPath: e.target.value.trim() || 'python' })
+  $('#checkScienceEnv').onclick = async () => {
+    $('#scienceEnvStatus').textContent = 'Checking Python and R packages...'
+    try { $('#scienceEnvStatus').textContent = formatScienceSummary(await window.hub.discoverScience({ workspaceRoot: effectiveNow().cwd })) }
+    catch (e) { $('#scienceEnvStatus').textContent = errText(e) }
+  }
   $('#addTemplate').onclick = () => addTemplateFlow().then(renderSlidesSettings)
   $('#setJudge').onchange = e => saveSetting({ judgeModel: e.target.value })
   $('#autoAddBtn').onclick = () => { const id = $('#autoAdd').value; if (id) saveSetting({ autoLadder: [...state.settings.autoLadder, id] }).then(renderAutoSettings) }
@@ -1300,7 +2020,12 @@ function wire() {
   $('#faWeb').onchange = e => saveSetting({ fileAccess: { ...state.settings.fileAccess, web: e.target.checked } })
   $('#faCloud').onchange = e => saveSetting({ fileAccess: { ...state.settings.fileAccess, cloud: e.target.checked } }).then(renderHeader)
   $('#setAutoCheck').onchange = e => saveSetting({ autoCheck: e.target.checked })
+  $('#setAutoTitle').onchange = e => saveSetting({ autoTitle: e.target.checked })
   $('#setAutoMinutes').onchange = e => saveSetting({ autoMinutes: Math.max(0, +e.target.value || 0) })
+  $('#saveResourceBudget').onclick = async () => {
+    try { await saveSetting({ resourceBudget: readTaskResourceBudget() }); toast('Task budget saved') }
+    catch (e) { toast(errText(e), 6000) }
+  }
   $('#setCompareRules').onchange = e => saveSetting({ compareRules: e.target.value })
   $('#setCheckRules').onchange = e => saveSetting({ checkRules: e.target.value })
   const defaults = () => window.hub.settingsDefaults()

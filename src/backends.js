@@ -2,9 +2,11 @@
 // Local models talk to Ollama on 127.0.0.1 only. Claude, Gemini and ChatGPT run through
 // their own command-line tools, which use the accounts you are already signed into.
 const { spawn } = require('node:child_process')
+const { backendEnv } = require('./runtime')
 const path = require('node:path')
 const os = require('node:os')
 const fs = require('node:fs')
+const { SkillManager, listAvailableSkills, parseSkill, safeRelative, buildSkillContext } = require('./skills')
 
 const OLLAMA = 'http://127.0.0.1:11434'
 const HOME = os.homedir()
@@ -107,26 +109,38 @@ async function deleteModel(name) {
 
 // ---------- skills (read from your Claude skills folder) ----------
 const SKILLS_DIR = path.join(HOME, '.claude', 'skills')
-function listSkills() {
-  const out = []
-  try {
-    for (const d of fs.readdirSync(SKILLS_DIR)) {
-      const file = path.join(SKILLS_DIR, d, 'SKILL.md')
-      if (!fs.existsSync(file)) continue
-      const head = fs.readFileSync(file, 'utf8').slice(0, 4000)
-      const fm = head.match(/^---\s*\n([\s\S]*?)\n---/)
-      const get = k => fm?.[1].match(new RegExp(`^${k}:\\s*(.*)$`, 'm'))?.[1].trim().replace(/^["']|["']$/g, '') || ''
-      out.push({ name: get('name') || d, description: get('description'), dir: d })
-    }
-  } catch {}
-  return out.sort((a, b) => a.name.localeCompare(b.name))
+function listSkills({ userDataDir } = {}) {
+  const manager = userDataDir ? new SkillManager(userDataDir) : null
+  return listAvailableSkills({ roots: [SKILLS_DIR], manager })
 }
-// A skill's instructions as text, for models that have no skill system of their own (local models).
-function skillText(name) {
-  const s = listSkills().find(x => x.name === name || x.dir === name)
-  if (!s) return ''
-  const body = fs.readFileSync(path.join(SKILLS_DIR, s.dir, 'SKILL.md'), 'utf8').replace(/^---[\s\S]*?\n---\s*/, '')
-  return `# Skill: ${s.name}\n${body.trim()}`.slice(0, 24_000)
+function skillText(name, { userDataDir } = {}) {
+  const manager = userDataDir ? new SkillManager(userDataDir) : null
+  const skill = listSkills({ userDataDir }).find(x => x.id === name || x.name === name || x.dir === name)
+  if (!skill) return ''
+  const body = skill.managed ? manager.loadInstructions(skill.id) : parseSkill(fs.readFileSync(path.join(skill.path, 'SKILL.md'), 'utf8')).instructions
+  return body ? `# Skill: ${skill.name}\n${body.trim()}`.slice(0, 48_000) : ''
+}
+function skillContext(name, { userDataDir, request = '', maxChars = 8000, maxResources = 3 } = {}) {
+  const skill = listSkills({ userDataDir }).find(x => x.id === name || x.name === name || x.dir === name)
+  if (!skill?.enabled) return { text: '', resources: [], chars: 0 }
+  const body = skillText(skill.id, { userDataDir }).replace(/^# Skill: [^\n]+\n/, '')
+  return buildSkillContext({ ...skill, instructions: body }, {
+    request, maxChars, maxResources,
+    readResource: relative => readSkillResource(skill.id, relative, { userDataDir }),
+  })
+}
+function readSkillResource(name, relative, { userDataDir } = {}) {
+  const manager = userDataDir ? new SkillManager(userDataDir) : null
+  const skill = listSkills({ userDataDir }).find(x => x.id === name || x.name === name || x.dir === name)
+  if (!skill?.enabled) throw new Error('Skill is not enabled')
+  if (skill.managed) return manager.readResource(skill.id, relative)
+  const root = fs.realpathSync(skill.path), file = path.resolve(root, ...safeRelative(relative).split('/'))
+  const rel = path.relative(root, file)
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) || !fs.existsSync(file) || !fs.statSync(file).isFile()) throw new Error('Skill resource not found')
+  const actual = fs.realpathSync(file), actualRel = path.relative(root, actual)
+  if (actualRel === '..' || actualRel.startsWith(`..${path.sep}`) || path.isAbsolute(actualRel)) throw new Error('Skill resource resolves outside its folder')
+  if (fs.statSync(actual).size > 512 * 1024) throw new Error('Skill resource exceeds the 512 KB read limit')
+  return fs.readFileSync(actual, 'utf8')
 }
 
 // ---------- Claude connectors ----------
@@ -141,7 +155,7 @@ function listMcpServers(cwd) {
   if (mcpNames) return Promise.resolve(mcpNames)
   return new Promise(resolve => {
     let buf = '', done = false
-    const p = spawn(claudePath(), ['-p', '--output-format', 'stream-json', '--verbose', '--model', 'haiku'], { cwd, windowsHide: true })
+    const p = spawn(claudePath(), ['-p', '--output-format', 'stream-json', '--verbose', '--model', 'haiku'], { cwd, env: backendEnv(), windowsHide: true })
     const finish = names => { if (done) return; done = true; try { p.kill() } catch {} ; if (names) mcpNames = names; resolve(names || []) }
     p.stdout.on('data', d => {
       buf += d
@@ -173,14 +187,28 @@ function claudePath() {
   return fs.existsSync(local) ? local : 'claude'
 }
 
-// Run a child process, feed it stdin, stream stdout lines, and allow cancelling.
+// Run a child process, feed it stdin, stream stdout lines, and allow cancelling its full process tree.
+function terminateTree(child) {
+  if (!child || child.killed) return
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      const killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, shell: false, stdio: 'ignore' })
+      killer.on('error', () => { try { child.kill() } catch {} })
+      killer.on('close', code => { if (code !== 0) { try { child.kill() } catch {} } })
+      return
+    } catch {}
+  }
+  try { child.kill('SIGTERM') } catch { try { child.kill() } catch {} }
+}
+
 function runProcess(cmd, args, { cwd, stdin, onLine, signal, env }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd, env: { ...process.env, ...env }, windowsHide: true })
+    const child = spawn(cmd, args, { cwd, env: backendEnv(process.env, env), windowsHide: true })
     let out = ''
     let err = ''
     let buf = ''
-    const abort = () => child.kill()
+    const abort = () => terminateTree(child)
+    if (signal?.aborted) { abort(); return resolve({ code: null, out: '', err: '', aborted: true }) }
     signal?.addEventListener('abort', abort, { once: true })
     child.stdout.setEncoding('utf8')
     child.stderr.setEncoding('utf8')
@@ -215,8 +243,18 @@ function transcriptOf(turns, system) {
     '\n\nAnswer the last User message.'
 }
 
+const CTX_BUCKETS = [4096, 8192, 16384, 32768, 65536, 131072]
+function computeAdaptiveCtx(messages, tools, maxCtx = 32768) {
+  const cap = Math.max(4096, Number(maxCtx) || 32768)
+  const msgChars = (messages || []).reduce((n, m) => n + (m.content?.length || 0) + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0), 0)
+  const toolChars = tools?.defs ? JSON.stringify(tools.defs).length : 0
+  const estimatedTokens = Math.ceil((msgChars + toolChars) / 3.5) + 2048
+  const bucket = CTX_BUCKETS.find(b => b >= estimatedTokens) || cap
+  return Math.min(cap, bucket)
+}
+
 // turns: [{ role, content, images?: [absolute paths] }]
-async function runOllama({ model, turns, system, ctx, think, format, tools, onText, onActivity = () => {}, signal }) {
+async function runOllama({ model, turns, system, ctx, think, format, tools, keepAlive, onText, onActivity = () => {}, signal }) {
   const messages = []
   if (system) messages.push({ role: 'system', content: system })
   for (const t of turns) {
@@ -225,6 +263,7 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, onTe
     messages.push(m)
   }
   let shown = '' // text from earlier rounds (before tool calls)
+  const usage = { promptTokens: 0, completionTokens: 0 }
   const seen = new Map() // call signature -> times run
   let stuck = false, nudged = false
   // Keep the conversation inside the model's memory: past this, the oldest tool output is dropped.
@@ -241,17 +280,18 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, onTe
   for (let round = 0; ; round++) {
     const toolsNow = tools && round < 15 && !stuck
     trim()
+    const effectiveCtx = computeAdaptiveCtx(messages, toolsNow ? tools : null, ctx || 32768)
     let res
     try {
       res = await fetch(`${OLLAMA}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, stream: true, think: !!think, messages: messages.map(({ role, content, tool_calls, tool_name, images }) => ({ role, content, ...(tool_calls ? { tool_calls } : {}), ...(tool_name ? { tool_name } : {}), ...(images ? { images } : {}) })), ...(format ? { format } : {}), ...(toolsNow ? { tools: tools.defs } : {}),
-          options: { temperature: 0.2, ...(ctx ? { num_ctx: ctx } : {}) } }),
+        body: JSON.stringify({ model, stream: true, think: !!think, ...(keepAlive !== undefined ? { keep_alive: keepAlive } : {}), messages: messages.map(({ role, content, tool_calls, tool_name, images }) => ({ role, content, ...(tool_calls ? { tool_calls } : {}), ...(tool_name ? { tool_name } : {}), ...(images ? { images } : {}) })), ...(format ? { format } : {}), ...(toolsNow ? { tools: tools.defs } : {}),
+          options: { temperature: 0.2, num_ctx: effectiveCtx } }),
         signal,
       })
     } catch (e) {
-      if (signal?.aborted) return { text: shown, aborted: true }
+      if (signal?.aborted) return { text: shown, aborted: true, usage: { ...usage, providerReported: usage.promptTokens + usage.completionTokens > 0 } }
       throw new Error('Could not reach Ollama. Is it running? It should be in the system tray.')
     }
     if (!res.ok) throw new Error(`Ollama answered ${res.status}: ${(await res.text()).slice(0, 300)}`)
@@ -271,13 +311,17 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, onTe
           if (!line.trim()) continue
           const o = JSON.parse(line)
           if (o.error) throw new Error(`Ollama: ${o.error}`)
+          if (o.done) {
+            usage.promptTokens += Number(o.prompt_eval_count || 0)
+            usage.completionTokens += Number(o.eval_count || 0)
+          }
           if (o.message?.tool_calls?.length) calls.push(...o.message.tool_calls)
           const piece = o.message?.content ?? ''
           if (piece) { text += piece; onText(tidy(shown + text)) }
         }
       }
     } catch (e) {
-      if (signal?.aborted) return { text: shown + text, aborted: true }
+      if (signal?.aborted) return { text: shown + text, aborted: true, usage: { ...usage, providerReported: usage.promptTokens + usage.completionTokens > 0 } }
       throw e
     }
     // A model that announces it will look at something and then stops gets one push to actually do it.
@@ -287,7 +331,7 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, onTe
       if (text.trim()) shown += text.trim() + '\n\n'
       continue
     }
-    if (!calls.length || !toolsNow) return { text: tidy(shown + text) }
+    if (!calls.length || !toolsNow) return { text: tidy(shown + text), usage: { ...usage, providerReported: usage.promptTokens + usage.completionTokens > 0 } }
     messages.push({ role: 'assistant', content: text, tool_calls: calls })
     if (text.trim()) shown += text.trim() + '\n\n'
     for (const c of calls) {
@@ -299,7 +343,7 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, onTe
       const n = (seen.get(sig) || 0) + 1; seen.set(sig, n)
       if (n >= 3) stuck = true
       const out = n > 1 ? `You already ran ${name} with these arguments. Don't repeat it. Use what you have, or tell the user what you couldn't do.` : (onActivity(tools.describe(name, args)), await tools.call(name, args))
-      if (signal?.aborted) return { text: shown, aborted: true }
+      if (signal?.aborted) return { text: shown, aborted: true, usage: { ...usage, providerReported: usage.promptTokens + usage.completionTokens > 0 } }
       messages.push({ role: 'tool', content: out.slice(0, Math.max(6000, Math.round(budget / 3))), tool_name: name, sig })
     }
   }
@@ -378,8 +422,7 @@ function agentWorkdir(userData) {
   return dir
 }
 
-// folder: when set, the CLI works in the chat's folder at the chat's permission level; otherwise read-only in an empty folder.
-async function runCli({ kind, turns, system, images, onText, signal, userData, folder, extraDirs = [], level }) {
+function buildCliSpec({ kind, folder, extraDirs = [], level, images = [], userData }) {
   const cwd = folder && fs.existsSync(folder) ? folder : agentWorkdir(userData)
   const open = cwd === folder
   // Gemini: reads always; edits at every level (like Claude's); any command only at "allow everything".
@@ -391,9 +434,15 @@ async function runCli({ kind, turns, system, images, onText, signal, userData, f
        ...(open ? ['--skip-trust', ...extraDirs.flatMap(d => ['--include-directories', d])] : [])]
     : [path.join(NPM, '@openai', 'codex', 'bin', 'codex.js'), 'exec', '--sandbox', cMode, '-C', cwd, ...(open ? extraDirs.flatMap(d => ['--add-dir', d]) : []), '--skip-git-repo-check', '--ephemeral',
        ...(images || []).flatMap(p => ['-i', p])]
+  return { cmd: 'node', args, cwd, open, mode: kind === 'gemini' ? gMode : cMode }
+}
+
+// folder: when set, the CLI works in the chat's folder at the chat's permission level; otherwise read-only in an empty folder.
+async function runCli({ kind, turns, system, images, onText, signal, userData, folder, extraDirs = [], level }) {
+  const spec = buildCliSpec({ kind, folder, extraDirs, level, images, userData })
   let text = ''
-  const r = await runProcess('node', args, {
-    cwd, stdin: transcriptOf(turns, system), signal,
+  const r = await runProcess(spec.cmd, spec.args, {
+    cwd: spec.cwd, stdin: transcriptOf(turns, system), signal,
     onLine: line => {
       if (kind === 'gemini' && /^(Warning: 256-color|Ripgrep is not available)/.test(line)) return
       text += (text ? '\n' : '') + line
@@ -428,6 +477,6 @@ A short answer that keeps what is right in each. Do not add new claims of your o
 Refer to the answers by model name. Do not comment on style.`
 
 module.exports = {
-  listModels, resolveModelId, ollamaModels, pullModel, deleteModel, listSkills, skillText,
-  runOllama, runClaude, runCli, transcriptOf, CHECK_RULES, COMPARE_RULES, claudePath, researchToolRules, listConnectors, IMAGE_EXT,
+  listModels, resolveModelId, ollamaModels, pullModel, deleteModel, listSkills, skillText, skillContext, readSkillResource,
+  runOllama, runClaude, runCli, runProcess, buildCliSpec, computeAdaptiveCtx, transcriptOf, CHECK_RULES, COMPARE_RULES, claudePath, researchToolRules, listConnectors, IMAGE_EXT,
 }

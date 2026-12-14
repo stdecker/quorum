@@ -118,7 +118,7 @@ function craftRules(s) {
   return keep || md.slice(0, 2500)
 }
 
-function storyboardPrompt(s, { request, material, figures, template, arc, minutes, current }) {
+function storyboardPrompt(s, { request, material, supplement, figures, template, arc, minutes, current }) {
   const guide = templateGuide(template)
   const arcMd = arc ? readText(arc.file) : ''
   return {
@@ -127,7 +127,8 @@ function storyboardPrompt(s, { request, material, figures, template, arc, minute
 Reply with JSON only, matching the schema you were given.
 
 Rules you must follow:
-- No invented content. The material below is the only source; your own knowledge and suggestions are not. Every number, n, p value, species, reagent and citation comes from the material. So do decisions, earlier meetings, plans, dates, future experiments, problems, open questions and interpretations: if the material doesn't state them, write a bracketed placeholder saying what belongs there, such as [Decision from last meeting], [Next experiment and date], [Question for the group] or [n per group]. Never fill a slot with your own idea.
+- Source hierarchy: attached textbooks and course resources are primary and control terminology and course framing; attached lecture notes are secondary. Supplemental web sources below may add context but never override local sources. Cite any web-derived claim with its URL in evidence. If the sources do not support a claim, use a bracketed placeholder rather than memory.
+- No invented content. Every number, n, p value, species, reagent and citation comes from the attached material or supplemental web sources below. So do decisions, earlier meetings, plans, dates, future experiments, problems, open questions and interpretations: if the sources don't state them, write a bracketed placeholder saying what belongs there, such as [Decision from last meeting], [Next experiment and date], [Question for the group] or [n per group]. Never fill a slot with your own idea.
 - Results slides: the body gives the n, the statistical test and the p value for the comparison shown, exactly as written in the material.
 - Results slides: the title is a full-sentence claim taken from the material, at most two lines. Read in order, the results titles should tell the story.
 - "body" holds the slide's text: 2 to 5 short phrases (at most 40 words in all), taken from the material. Every content, figure and backup slide needs a body. When the material doesn't have what a slot needs (for example last meeting's decisions or the questions for the group), write bracketed placeholders saying what goes there, such as [Decision from last meeting] or [Question about sample size]. Use an empty list only for title, section and closing slides.
@@ -152,7 +153,10 @@ ${figures.length ? figures.map(f => `- ${f}`).join('\n') : '(none attached)'}
 ${current ? `Current storyboard (JSON). Apply the requested change and keep everything else exactly as it is:\n${JSON.stringify(current)}\n\nRequested change:\n${request}` : `Request:\n${request}`}
 
 Material:
-${material || '(no files attached; use only what the request says)'}`,
+${material || '(no files attached; use only what the request says)'}
+
+Supplemental web sources (secondary to local material):
+${supplement || '(web enrichment not requested or no usable pages found)'}`,
   }
 }
 

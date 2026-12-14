@@ -19,6 +19,7 @@
       <nav class="chat-list" id="chatList"></nav>
       <div class="sidebar-foot">
         <div class="status" id="status" title="Which model services are available"></div>
+        <button class="icon-btn" id="openMissions" title="Missions (multi-step workflows)"><svg viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7"/><circle cx="5" cy="12" r="2"/></svg></button>
         <button class="icon-btn" id="openSettings" title="Settings (Ctrl ,)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
       </div>
     </aside>
@@ -30,6 +31,8 @@
           <div class="chat-title" id="chatTitle" title="Double-click to rename"></div>
         </div>
         <div class="header-actions">
+          <span class="chip privacy-lock hidden" id="privacyChip" title="Local-only privacy policy: cloud models and web tools are blocked">Local only</span>
+          <button class="chip hidden" id="returnAutoChip" title="Switch back to Auto (local-first) to save cloud credits">Return to Auto</button>
           <button class="chip" id="folderChip" title="Folder Claude works in for this chat"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span id="folderName"></span></button>
           <button class="chip" id="permChip" title="What Claude may do in this chat"><svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/></svg><span id="permName"></span></button>
           <span class="chip quiet hidden" id="costChip" title="Estimated Claude cost of this chat"></span>
@@ -45,6 +48,9 @@
           <div class="attachments" id="attachments"></div>
           <div class="skill-tag hidden" id="skillTag"></div>
           <div class="slides-bar hidden" id="slidesBar">
+            <button class="btn" id="bookSources" title="Choose PDF textbooks from Box\Books">Textbooks</button>
+            <button class="btn" id="courseSources" title="Choose PDFs from Book Slides and Resources">Course files</button>
+            <label class="check-row" title="Search the web for supplemental context; local PDFs stay primary"><input type="checkbox" id="dkWeb"> Web supplement</label>
             <label>Template <select id="dkTemplate"></select></label>
             <label>Talk <select id="dkArc"></select></label>
             <label>Minutes <input id="dkMinutes" type="number" min="1" max="120" step="1"></label>
@@ -59,6 +65,7 @@
             <button class="quorum-toggle slides-toggle" id="slidesToggle" title="Slides: build a deck with your deck-prep skill (Ctrl Shift S)"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4M8 20h8"/></svg><span>Slides</span></button>
             <span class="spacer"></span>
             <span class="hint" id="composerHint"></span>
+            <button class="btn hidden" id="pauseBtn" title="Pause this task so you can resume it later">Pause</button>
             <button class="send" id="send" title="Send"><svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
           </div>
         </div>
@@ -97,7 +104,33 @@
         <div class="row"><input id="pjCwd" readonly placeholder="Use the default folder"><button class="btn" id="pjPickCwd">Choose...</button></div></label>
       <label class="field"><span>Model for new chats</span><select id="pjModel"></select></label>
       <label class="field"><span>What Claude may do</span><select id="pjPermission"></select></label>
-      <label class="field"><span>Instructions every chat in this project gets</span><textarea id="pjInstructions" rows="5" placeholder="Background, target journal, terms to use, what to avoid..."></textarea></label>
+      <label class="field"><span>Privacy policy</span><select id="pjPrivacy">
+        <option value="ask-before-cloud">Ask before cloud (default)</option>
+        <option value="local-only">Local only — never send to cloud models or web</option>
+        <option value="allow-cloud">Allow cloud models without asking</option>
+      </select></label>
+      <label class="field"><span>Instructions every chat in this project gets</span><textarea id="pjInstructions" rows="4" placeholder="Background, target journal, terms to use, what to avoid..."></textarea></label>
+      <details class="budget-settings"><summary>Scientific Python environment (optional)</summary>
+        <p class="muted small-print">Quorum auto-detects <code>.venv</code> in the project folder, or you can point to a specific virtual environment.</p>
+        <div class="row"><input id="pjPythonVenv" placeholder="Auto-detect .venv in project folder"><button class="btn" id="pjPickVenv">Choose...</button><button class="btn" id="pjCreateVenv">Create .venv</button><button class="btn" id="pjCheckSci">Check</button></div>
+        <p class="muted small-print" id="pjSciStatus"></p>
+      </details>
+      <details class="budget-settings"><summary>Project resource budget (optional)</summary>
+        <p class="muted small-print">Project limits track cumulative usage across chats and missions in this project; task limits still apply per turn.</p>
+        <div class="grid2">
+          <label class="field"><span>Maximum model calls</span><input id="pjBudgetCalls" type="number" min="0" step="1" placeholder="Unlimited"></label>
+          <label class="field"><span>Maximum estimated tokens</span><input id="pjBudgetTokens" type="number" min="0" step="100" placeholder="Unlimited"></label>
+          <label class="field"><span>Maximum cloud calls</span><input id="pjBudgetCloudCalls" type="number" min="0" step="1" placeholder="Unlimited"></label>
+          <label class="field"><span>Maximum estimated cloud cost (USD)</span><input id="pjBudgetCost" type="number" min="0" step="0.01" placeholder="Unlimited"></label>
+        </div>
+        <div class="row"><span class="muted small-print" id="pjBudgetUsage"></span><span class="spacer"></span><button class="btn quiet-btn hidden" id="pjResetBudget">Reset usage</button></div>
+      </details>
+      <details class="budget-settings"><summary>Project agents, skills &amp; templates (optional)</summary>
+        <p class="muted small-print">Leave unchecked to allow all enabled items. Check specific ones to scope this project workspace.</p>
+        <div class="field"><span>Agents</span><div class="checks compact-checks" id="pjAgents"></div></div>
+        <div class="field"><span>Skills</span><div class="checks compact-checks" id="pjSkills"></div></div>
+        <div class="field"><span>Templates</span><div class="checks compact-checks" id="pjTemplates"></div></div>
+      </details>
       <div class="modal-actions"><button class="btn danger hidden" id="pjDelete">Delete project</button><span class="spacer"></span><button class="btn" id="pjCancel">Cancel</button><button class="btn primary" id="pjSave">Save</button></div>
     </div>
   </div>
@@ -111,6 +144,8 @@
         <button data-tab="general" class="on">General</button>
         <button data-tab="personal">Personalize</button>
         <button data-tab="models">Local models</button>
+        <button data-tab="skills">Skills</button>
+        <button data-tab="agents">Agents</button>
         <button data-tab="permissions">Permissions</button>
         <button data-tab="connectors">Connectors</button>
         <button data-tab="auto">Auto model</button>
@@ -127,6 +162,7 @@
             <div class="row"><input id="setCwd" readonly><button class="btn" id="pickCwd">Choose...</button></div></label>
           <label class="field"><span>What Claude may do without asking (chats and projects can override this)</span><select id="setPermission"></select></label>
           <label class="field"><span>Send messages with</span><select id="setSendKey"><option value="enter">Enter (Shift+Enter for a new line)</option><option value="ctrl">Ctrl+Enter (Enter for a new line)</option></select></label>
+          <label class="check-row"><input type="checkbox" id="setInputNotifications"> Show a banner when Quorum needs your input</label>
           <div class="grid2">
             <label class="field"><span>Appearance</span><select id="setTheme"><option value="dark">Dark</option><option value="light">Light</option><option value="system">Match Windows</option></select></label>
             <label class="field"><span>Text size</span><select id="setSize"><option value="small">Small</option><option value="normal">Normal</option><option value="large">Large</option></select></label>
@@ -145,6 +181,25 @@
           <p class="muted small-print">Names come from ollama.com/library. Only download models from publishers you trust; they run fully offline once installed.</p>
           <div id="pullStatus"></div>
           <div class="model-list" id="localList"></div>
+        </section>
+        <section data-pane="skills">
+          <p class="muted small-print">Import existing Claude Skills from GitHub, a folder, or a ZIP. Quorum pins each version, inspects scripts and dependencies without running them, and keeps new imports disabled until you review them. Reimport a GitHub skill to install a newer commit; previous versions remain available for rollback.</p>
+          <div class="row"><input id="skillRepo" placeholder="GitHub repository, e.g. stdecker/deck-prep"><input id="skillRef" placeholder="Branch, tag or commit (optional)"><button class="btn primary" id="skillImportGithub">Import from GitHub</button></div>
+          <label class="field"><span>Skill folder inside repository or ZIP (optional for one-skill sources)</span><input id="skillPath" placeholder="skills/review"></label>
+          <div class="row"><button class="btn" id="skillImportFolder">Import local skill folder...</button><button class="btn" id="skillImportZip">Import ZIP...</button><button class="btn" id="skillCheckUpdates">Check GitHub updates</button></div>
+          <div class="row"><input id="skillBrowseOwner" placeholder="GitHub username (blank = your signed-in account repos)"><button class="btn" id="skillBrowseGitHub">Browse GitHub skills</button></div>
+          <div id="skillGitHubBrowser" class="model-list hidden"></div>
+          <div id="skillList" class="model-list"></div>
+          <div id="skillDetail" class="skill-detail hidden"></div>
+          <h3 class="pane-sub">Document templates</h3>
+          <p class="muted small-print">Import Word, Excel, PowerPoint, Markdown, text, CSV or JSON templates. Quorum discovers <code>{{PLACEHOLDER}}</code> fields, keeps immutable versioned copies, and never edits originals.</p>
+          <div class="row"><input id="templateName" placeholder="Template name"><input id="templateCategory" placeholder="Category, e.g. clinical"><button class="btn primary" id="templateImport">Import template...</button></div>
+          <div id="templateLibrary" class="model-list"></div>
+          <div id="templateDetail" class="skill-detail hidden"></div>
+        </section>
+        <section data-pane="agents">
+          <p class="muted small-print">Provider-independent specialized agent contracts. Configure preferred model tier, cloud escalation policy, human approval gates, and per-agent call limits without tying roles to a single vendor.</p>
+          <div id="agentList" class="model-list"></div>
         </section>
         <section data-pane="permissions">
           <p class="muted small-print">What Claude, and other models you allow below, may do without asking. Every level can read, search and edit files in the chat's folder and use skills, the web and your allowed connectors. Add the commands a level may run, such as node, python, Rscript or git. Commands not listed stay blocked.</p>
@@ -211,6 +266,18 @@
           </select></label>
           <label class="field"><span>Move on when a model hasn't finished after this many minutes (0 = wait as long as it takes; the last model on the list always gets to finish)</span><input id="setAutoMinutes" type="number" min="0" max="60" step="0.5"></label>
           <label class="check-row"><input type="checkbox" id="setAutoCheck"> Check answers from free models and move up when they fall short</label>
+          <label class="check-row"><input type="checkbox" id="setAutoTitle"> Name new chats with a local model after the first answer (stays on this computer)</label>
+          <details class="budget-settings"><summary>Optional per-task resource budgets</summary>
+            <p class="muted small-print">Blank fields are unlimited. A monetary cap blocks cloud calls unless you configure an estimated per-model rate. Provider-reported usage and estimates are shown separately.</p>
+            <div class="grid2">
+              <label class="field"><span>Maximum model calls</span><input id="setBudgetCalls" type="number" min="0" step="1" placeholder="Unlimited"></label>
+              <label class="field"><span>Maximum estimated tokens</span><input id="setBudgetTokens" type="number" min="0" step="100" placeholder="Unlimited"></label>
+              <label class="field"><span>Maximum cloud calls</span><input id="setBudgetCloudCalls" type="number" min="0" step="1" placeholder="Unlimited"></label>
+              <label class="field"><span>Maximum estimated cloud cost (USD)</span><input id="setBudgetCost" type="number" min="0" step="0.01" placeholder="Unlimited"></label>
+            </div>
+            <label class="field"><span>Model price estimates (USD per 1,000 tokens; JSON keyed by model id)</span><textarea id="setModelRates" rows="4" spellcheck="false" placeholder='{"claude-sonnet":{"inputPer1k":3,"outputPer1k":15}'></textarea></label>
+            <button class="btn" id="saveResourceBudget">Save task budget</button>
+          </details>
         </section>
         <section data-pane="slides">
           <p class="muted small-print">Slides mode runs your deck-prep skill. A model writes the storyboard and speaker notes; the skill's own scripts build the .pptx, PDF and review sheet. With local models nothing leaves this computer.</p>
@@ -226,7 +293,9 @@
           <div class="field"><span>Templates</span><div id="deckTemplates"></div></div>
           <div class="row add-row"><button class="btn" id="addTemplate">+ Add a template from a .pptx or .potx</button></div>
           <label class="field"><span>deck-prep skill folder</span><input id="setDeckDir" placeholder="Default: your .claude\skills\deck-prep"></label>
-          <label class="field"><span>Python command</span><input id="setPython" placeholder="python"></label>
+          <label class="field"><span>Python command</span>
+            <div class="row"><input id="setPython" placeholder="python"><button class="btn" id="checkScienceEnv">Check Python / R</button></div></label>
+          <p class="muted small-print" id="scienceEnvStatus"></p>
           <p class="muted small-print" id="deckStatus"></p>
         </section>
         <section data-pane="usage">
@@ -235,6 +304,29 @@
         </section>
       </div>
       <button class="icon-btn modal-close" id="closeSettings" title="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+  </div>
+
+  <!-- missions -->
+  <div class="modal-back" id="missionsBack">
+    <div class="modal settings missions-modal" role="dialog" aria-labelledby="missionsTitle">
+      <nav class="tabs missions-nav">
+        <h2 id="missionsTitle">Workflows &amp; Missions</h2>
+        <button class="btn primary" id="missionNewBtn">+ New mission</button>
+        <div class="group-label">Teaching tools (local)</div>
+        <div class="mission-nav-list">
+          <button id="toolSyllabusBtn"><span>Syllabus reviser (.docx)</span><span class="mission-badge">local</span></button>
+          <button id="toolGraderBtn"><span>Rubric grader (batch)</span><span class="mission-badge">local</span></button>
+        </div>
+        <div class="group-label">Guided workflows</div>
+        <div id="missionDefList" class="mission-nav-list"></div>
+        <div class="group-label">Recent runs</div>
+        <div id="missionRunList" class="mission-nav-list"></div>
+      </nav>
+      <div class="tab-body missions-body" id="missionsBody">
+        <p class="muted small-print">Select a mission to run or a past run to inspect its provenance and artifacts.</p>
+      </div>
+      <button class="icon-btn modal-close" id="closeMissions" title="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     </div>
   </div>
 

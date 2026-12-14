@@ -1,6 +1,15 @@
 node_modules/
 dist/
+dist-local/
+test-artifacts/
 build/icon-src/
+/missions/output/
+/mission-runs/
+/force_write_test.js
+/test_engine.js
+*.tmp
+*.swap
+*.bak
 *.log
 .DS_Store
 Thumbs.db

@@ -17,12 +17,12 @@ function skillHasScripts(name) {
 }
 
 // What the question needs, before any model is asked.
-function needsOf(question, maxChars) {
+function needsOf(question, maxChars, requiresScript = skillHasScripts) {
   const files = question.files || []
   return {
     images: files.some(f => f.image),
     long: files.some(f => !f.image && (f.text == null || f.chars > maxChars)),
-    scriptSkill: skillHasScripts(question.skill),
+    scriptSkill: !!requiresScript(question.skill),
   }
 }
 
