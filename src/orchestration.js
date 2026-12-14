@@ -126,7 +126,13 @@ function selectInitialResource(models, requirements = {}) {
 }
 
 function selectReviewer(models, authorModelId, { privacy = 'local-first' } = {}) {
-  const candidates = (models || []).filter(m => m?.id !== authorModelId && (privacy !== 'local-only' || m.kind === 'ollama'))
+  const candidates = (models || []).filter(m =>
+    m &&
+    m.id !== authorModelId &&
+    !m.embedding &&
+    !m.hidden &&
+    !['missing', 'auto'].includes(m.kind) &&
+    (privacy !== 'local-only' || m.kind === 'ollama'))
   const ranked = candidates.map(model => ({ model, score: model.kind === 'ollama' ? 0 : model.kind === 'gemini' ? 1 : model.kind === 'codex' ? 2 : 3 }))
   ranked.sort((a, b) => a.score - b.score || (Number(a.model.size) || 0) - (Number(b.model.size) || 0))
   return ranked[0]?.model || null

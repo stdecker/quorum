@@ -1,6 +1,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { ResourceBudget, mergeBudgets, selectInitialResource, selectReviewer, shouldIndependentlyReview, createExecutionLedger } = require('../src/orchestration')
+const { fastRoute, deterministicCheck } = require('../src/auto')
 
 const local = { id: 'ollama:small', kind: 'ollama', tools: true }
 const cloud = { id: 'claude-sonnet', kind: 'claude' }
@@ -45,4 +46,42 @@ test('tool execution ledger shares concurrent duplicates and caches the side-eff
   assert.equal(a, 'written and verified')
   assert.equal(b, a)
   assert.equal(await ledger.execute('write:artifact', () => 'should not run'), a)
+})
+
+test('selectReviewer excludes embedding and hidden models even when smallest on disk', () => {
+  const models = [
+    { id: 'ollama:embeddinggemma', kind: 'ollama', size: 621e6, embedding: true, hidden: true },
+    { id: 'ollama:gemma4:e4b', kind: 'ollama', size: 6.6e9, embedding: false, hidden: false },
+    { id: 'ollama:gemma4-26b-32k', kind: 'ollama', size: 18e9, embedding: false, hidden: false },
+    { id: 'claude-sonnet', kind: 'claude' },
+  ]
+  assert.equal(selectReviewer(models, 'ollama:gemma4-26b-32k', { privacy: 'local-only' }).id, 'ollama:gemma4:e4b')
+  assert.equal(selectReviewer(models, 'ollama:gemma4:e4b', { privacy: 'local-only' }).id, 'ollama:gemma4-26b-32k')
+})
+
+test('fastRoute and deterministicCheck avoid unnecessary router LLM calls and VRAM ping-pong', () => {
+  const pyRoute = fastRoute({ text: 'Fix the Bland-Altman function in this script' }, { activeFile: 'C:\\work\\analysis.py' })
+  assert.equal(pyRoute.code, true)
+  assert.equal(pyRoute.tools, true)
+  assert.equal(pyRoute.edits, true)
+
+  const docRoute = fastRoute({ text: 'Update the study dates in this document' }, { activeFile: 'C:\\work\\protocol.docx' })
+  assert.equal(docRoute.tools, true)
+  assert.equal(docRoute.edits, true)
+
+  const simpleRoute = fastRoute({ text: 'Define cardiac output in two sentences.' })
+  assert.equal(simpleRoute.level, 'simple')
+
+  const hardRoute = fastRoute({ text: 'Draft a statistical analysis plan with mixed-effects power calculation.' })
+  assert.equal(hardRoute.level, 'hard')
+
+  const refusal = deterministicCheck('I cannot access your local files. Please paste the contents.', { folders: true, toolLog: '' })
+  assert.equal(refusal.adequate, false)
+  assert.equal(refusal.retrySameModel, true)
+
+  const truncated = deterministicCheck('Here is the script:\n```python\n' + 'x = 1\n'.repeat(80), { folders: false, toolLog: '' })
+  assert.equal(truncated.adequate, false)
+  assert.equal(truncated.retrySameModel, false)
+
+  assert.equal(deterministicCheck('Cardiac output equals heart rate times stroke volume.', { folders: true, toolLog: '' }).adequate, true)
 })

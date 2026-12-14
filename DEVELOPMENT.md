@@ -148,7 +148,7 @@ Provider tool protocols remain partly provider-specific: Ollama uses Quorum's ce
 
 ### Verified in this increment
 
-- **Full deterministic suite (`npm test`):** **65 tests passed, 0 failed, 0 skipped** (up from 56). All JS files under `src/`, `missions/`, and `test/` passed `node --check`; `git diff --check` passed.
+- **Full deterministic suite (`npm test`):** **67 tests passed, 0 failed, 0 skipped** (up from 56). All JS files under `src/`, `missions/`, and `test/` passed `node --check`; `git diff --check` passed.
 - **Interactive Guided Workflows & 0-token Template Steps ([mission_engine.js](missions/mission_engine.js), [workflows.js](src/workflows.js)):** Added `needs-feedback` interactive pauses (`pauseForFeedbackAfter` + `submitFeedback`), deterministic `template_inspect` (0-token placeholder discovery + missing-field form) and `template_populate` (formatting-preserving DOCX/text population + SHA-256 verification) mission steps, mission-level `privacyLock: 'local-only'`, and four seeded starter kits:
   - `clinical-protocol-icf-guided` (Template inspect → Local intake & clarifying questions → Draft → Deterministic DOCX population → Human-approved Regulatory QA)
   - `clinical-sap-analysis-simulation` (Local data inspection & SAP/simulation plan + feedback → Python execution in project `.venv` → Independent local verification)
@@ -169,6 +169,7 @@ Provider tool protocols remain partly provider-specific: Ollama uses Quorum's ce
   - Adaptive Ollama `num_ctx` bucketing (`4k` → `8k` → `16k` → `32k`+) in [backends.js](src/backends.js) to reduce VRAM KV-cache overhead on short prompts, `keep_alive: '2m'` on helper calls, smallest-local-model selection (`fastLocalModelId`) for chat retitling to avoid VRAM swaps, and a 0ms fast-path local route for obvious short routine prompts.
   - Metadata-first (`size` + `mtimeMs`) workspace snapshotting in [scientific.js](src/scientific.js) so unchanged large datasets aren't re-hashed on every script run, plus concurrent Python/R probes via `Promise.all`.
   - In-memory caches in [main.js](src/main.js) for chat sidebar index (`chatIndex`), settings, projects, and discovered skills (invalidated on mutation).
+  - **Smooth Auto routing & punting ([orchestration.js](src/orchestration.js), [auto.js](src/auto.js), [main.js](src/main.js)):** Fixed `selectReviewer()` bug that could select `embedding` / `hidden` models (e.g. `embeddinggemma`), added 0 ms `fastRoute()` heuristics (routing Workbench code/docs, complex clinical/scientific tasks, and routine prompts without an extra router LLM call), added < 1 ms `deterministicCheck()` before LLM review, stopped VRAM ping-pong retrying weak local models after LLM review failures (punt immediately instead), skipped local Ollama re-checks on simple local replies and routine cloud replies, and added a 60s cold-start / 45s mid-stream stall watchdog.
   - `requestAnimationFrame` + adaptive throttling for streaming Markdown renders in [app.js](src/renderer/app.js), and bounded parallel concurrency (6 workers) for GitHub skill discovery and update checks in [skills.js](src/skills.js).
 
 ### Remaining limitations

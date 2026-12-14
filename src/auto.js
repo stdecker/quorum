@@ -123,4 +123,56 @@ const unfoundedClaim = (answer, toolLog) => {
   return !!m && LOOKED_AT.test(answer.slice(m.index, m.index + m[0].length + 80))
 }
 
-module.exports = { unfoundedClaim, typedDirs, FOLLOW_ON, pointsAtLocalFiles, strength, MIN, needsOf, eligible, ROUTE_SCHEMA, routePrompt, CHECK_SCHEMA, checkPrompt }
+const CODE_FILE_EXT = /\.(py|r|js|mjs|cjs|ts|tsx|jsx|sql|sh|ps1|html?|css|json|ya?ml)$/i
+const DOC_FILE_EXT = /\.(docx|xlsx|pptx|csv|tsv|pdf|md)$/i
+const EDIT_INTENT = /\b(edit|fix|change|add|update|implement|refactor|modify|write|create|populate|revise|insert|replace|debug)\b/i
+const CODE_INTENT = /\b(python|rscript|script|function|class|regex|sql|javascript|typescript|pandas|scipy|matplotlib|plot|simulate|simulation|debug|traceback|syntax error|refactor|unit test)\b/i
+const HARD_INTENT = /\b(full review|manuscript review|peer review|protocol|informed consent|irb application|statistical analysis plan|sap\b|mixed[- ]effects|regulatory submission|nih grant|f32|r01|k99|sample size|power calculation)\b/i
+const WEB_INTENT = /\b(search the web|look up online|latest|current|pubmed|zenodo|github repo|fetch url|http:\/\/|https:\/\/)\b/i
+
+// Instant 0 ms deterministic router for unambiguous requests; returns null when the LLM router should decide.
+function fastRoute(question, { activeFile = null, selectedSkills = [], hasHistory = false } = {}) {
+  const text = String(question?.text || '').trim()
+  const files = question?.files || []
+  const ext = activeFile ? path.extname(activeFile).toLowerCase() : ''
+  const wantsWeb = WEB_INTENT.test(text)
+  const wantsEdit = EDIT_INTENT.test(text)
+
+  if (activeFile && CODE_FILE_EXT.test(ext) && !wantsWeb) {
+    return { level: HARD_INTENT.test(text) ? 'hard' : 'moderate', code: true, tools: true, edits: wantsEdit, web: false, why: `active code file ${path.basename(activeFile)} (instant route)` }
+  }
+  if (activeFile && DOC_FILE_EXT.test(ext) && !wantsWeb) {
+    return { level: HARD_INTENT.test(text) ? 'hard' : 'moderate', code: CODE_INTENT.test(text), tools: true, edits: wantsEdit, web: false, why: `active workbench file ${path.basename(activeFile)} (instant route)` }
+  }
+  if (HARD_INTENT.test(text) && !wantsWeb) {
+    return { level: 'hard', code: CODE_INTENT.test(text), tools: false, edits: wantsEdit, web: false, why: 'high-complexity clinical/scientific task (instant route)' }
+  }
+  if (CODE_INTENT.test(text) && !wantsWeb && text.length < 1500) {
+    return { level: 'moderate', code: true, tools: false, edits: wantsEdit, web: false, why: 'coding or data analysis request (instant route)' }
+  }
+  if (!hasHistory && !files.length && !selectedSkills.length && !wantsWeb && text.length > 0 && text.length <= 220 && !/\b(file|folder|directory|csv|docx|pptx|pdf|excel|xlsx|analyze|analyse)\b/i.test(text)) {
+    return { level: 'simple', code: false, tools: false, edits: false, web: false, why: 'short routine request (instant route)' }
+  }
+  return null
+}
+
+const FALSE_CANT_ACCESS = /\b(i (?:cannot|can't|do not|don't) (?:access|see|open|read|edit|modify|view) (?:your )?(?:local )?(?:files?|folders?|code|documents?|computer|disk)|please (?:paste|upload|share|provide) the (?:file|code|document|contents))\b/i
+
+// Zero-cost (<1 ms) quality check that catches empty/truncated outputs, false tool refusals, and unfounded file claims.
+function deterministicCheck(answerText, { folders = false, toolLog = null } = {}) {
+  const text = String(answerText || '').trim()
+  if (!text) return { adequate: false, retrySameModel: false, problem: 'The model returned an empty answer.' }
+  if (toolLog != null && unfoundedClaim(text, toolLog)) {
+    return { adequate: false, retrySameModel: true, problem: 'It claimed to inspect or read files/code without calling any tools.' }
+  }
+  if (folders && toolLog === '' && FALSE_CANT_ACCESS.test(text)) {
+    return { adequate: false, retrySameModel: true, problem: 'It said it cannot access local files even though file tools are enabled.' }
+  }
+  const fences = (text.match(/```/g) || []).length
+  if (fences % 2 === 1 && text.length > 400) {
+    return { adequate: false, retrySameModel: false, problem: 'The answer was cut off inside an unclosed code block.' }
+  }
+  return { adequate: true }
+}
+
+module.exports = { unfoundedClaim, deterministicCheck, fastRoute, typedDirs, FOLLOW_ON, pointsAtLocalFiles, strength, MIN, needsOf, eligible, ROUTE_SCHEMA, routePrompt, CHECK_SCHEMA, checkPrompt }

@@ -443,7 +443,7 @@ function usesFolder(info, eff = null) {
 }
 
 // Run one model into one answer slot. Used for normal answers and for each quorum answer.
-async function runSlot(chat, slot, info, upto, signal, { useSession, feedback = null }) {
+async function runSlot(chat, slot, info, upto, signal, { useSession, feedback = null, onProgress = null }) {
   const eff = effective(chat)
   const privacyCheck = enforcePrivacyPolicy({ project: eff.project, settings: getSettings(), modelInfo: info })
   if (!privacyCheck.allowed) throw new Error(privacyCheck.reason)
@@ -460,8 +460,8 @@ async function runSlot(chat, slot, info, upto, signal, { useSession, feedback = 
   const images = (question.files || []).filter(f => f.image)
   let lastPush = 0
   const push = () => send('chat:stream', { chatId: chat.id, msgId: slot.id, text: slot.text, activity: slot.activity, outputs: slot.outputs })
-  const onText = t => { slot.text = t; const now = Date.now(); if (now - lastPush > 50) { lastPush = now; push() } }
-  const onActivity = a => { slot.activity.push(a); push() }
+  const onText = t => { slot.text = t; onProgress?.(); const now = Date.now(); if (now - lastPush > 50) { lastPush = now; push() } }
+  const onActivity = a => { slot.activity.push(a); onProgress?.(); push() }
   const onFile = f => { if (!slot.outputs.includes(f)) slot.outputs.push(f); push(); send('workbench:fileChanged', { chatId: chat.id, path: f }) }
   const activeFileDir = (question?.activeFile && path.isAbsolute(question.activeFile) && fs.existsSync(question.activeFile)) ? path.dirname(question.activeFile) : null
   const activeFileNote = question?.activeFile ? `Active file open in the user's Workbench pane: ${question.activeFile}. When the user refers to "this script", "this file", "this sheet", "this document", "this PDF", or "this deck", inspect and work on that file directly using your tools.` : ''
@@ -926,9 +926,14 @@ async function routeFor(chat, question, signal, onStep, budget = null) {
   if (need.images) why.push('it has images, so only models that read images')
   let level = 'moderate', code = false
   const router = autoRouterId()
-  if (!need.tools && isObviousSimplePrompt(chat, question, selectedSkills)) {
-    level = 'simple'
-    why.unshift('short routine request (fast local route)')
+  const fast = A.fastRoute(question, { activeFile: question.activeFile, selectedSkills, hasHistory: chat.messages.filter(m => m.role === 'user').length > 1 })
+  if (fast) {
+    level = fast.level
+    code = !!fast.code
+    if (fast.edits) need.edits = true
+    if (fast.web) need.web = true
+    if (fast.tools) need.tools = true
+    why.unshift(fast.why)
   } else if (!need.tools && router) {
     onStep(`Choosing a model with ${modelInfo(router).label}`)
     const files = (question.files || []).map(f => `${f.name}${f.image ? ' (image)' : f.chars ? ` (${f.chars.toLocaleString()} characters)` : ''}`).join(', ')
@@ -971,7 +976,7 @@ async function routeFor(chat, question, signal, onStep, budget = null) {
   if (start < 0) start = Math.max(0, list.length - 1)
   // Tool work that isn't trivial goes straight to Sonnet when it's on the list: Claude answers aren't re-checked.
   if (need.tools && level !== 'simple' && list[start]?.kind === 'claude') { const so = list.findIndex(m => m.id === 'claude-sonnet'); if (so > start) start = so }
-  return { list, start, why: why.join('; ') || `${level} task` }
+  return { list, start, level, why: why.join('; ') || `${level} task` }
 }
 // May this answer leave the PC for this model? Asks in the chat when settings say so.
 async function cloudAllowed(chat, reply, info, reason, signal) {
@@ -1014,10 +1019,15 @@ async function autoVerdict(chat, question, answerText, signal, answeredBy, activ
   const inputTokens = Math.ceil(prompt.length / 4), permit = budget?.canStart({ modelId: info.id, inputTokens, outputTokens: 256 })
   if (permit && !permit.allowed) return { adequate: true, reviewSkipped: permit.reason, reviewerId: info.id }
   const started = Date.now()
-  const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], ctx: 32768, format: A.CHECK_SCHEMA, onText: () => {}, signal })
-  budget?.record({ modelId: info.id, inputTokens, outputTokens: 256, usage: r.usage, elapsedMs: Date.now() - started })
-  try { return { ...JSON.parse(r.text.trim().replace(/^```(?:json)|```$/g, '')), reviewerId: info.id, usage: r.usage || null } }
-  catch { return { adequate: false, problem: 'Independent reviewer returned invalid structured output.', reviewerId: info.id, usage: r.usage || null } }
+  try {
+    const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], ctx: 16384, keepAlive: '2m', format: A.CHECK_SCHEMA, onText: () => {}, signal })
+    budget?.record({ modelId: info.id, inputTokens, outputTokens: 256, usage: r.usage, elapsedMs: Date.now() - started })
+    try { return { ...JSON.parse(r.text.trim().replace(/^```(?:json)?|```$/g, '')), reviewerId: info.id, usage: r.usage || null } }
+    catch { return { adequate: true, reviewSkipped: 'Independent reviewer returned non-JSON output; keeping answer.', reviewerId: info.id, usage: r.usage || null } }
+  } catch (e) {
+    if (signal?.aborted) throw e
+    return { adequate: true, reviewSkipped: `Independent reviewer unavailable (${e.message}); keeping answer.`, reviewerId: info.id }
+  }
 }
 // Replace the placeholder title (the first prompt's text) with a short topic name from the local router model.
 // Runs once, after the first answer; a rename made by the user in the meantime is kept.
@@ -1088,19 +1098,27 @@ async function autoAnswer(chat, reply, ac) {
       reply.auto.picked = info.id
       saveRun(chat); send('chat:changed', { chatId: chat.id })
       const claudeTried = reply.auto.steps.some(x => modelInfo(x.modelId).kind === 'claude')
-      // Each model but the last gets a time limit; past it, Auto moves on.
+      // Each model but the last gets a smart stall watchdog (60s cold-start / 45s mid-stream silence) + total duration cap.
       const mins = +getSettings().autoMinutes || 0, lastLevel = i === route.list.length - 1
       const attempt = new AbortController(), onStop = () => attempt.abort()
       signal.addEventListener('abort', onStop, { once: true })
-      let timedOut = false
+      let timedOut = false, stalled = false, hadProgress = false
       const timer = mins > 0 && !lastLevel ? setTimeout(() => { timedOut = true; attempt.abort() }, mins * 60_000) : null
+      let stallTimer = null
+      const armStall = ms => {
+        clearTimeout(stallTimer)
+        if (!lastLevel) stallTimer = setTimeout(() => { stalled = true; attempt.abort() }, ms)
+      }
+      armStall(60_000)
+      const onProgress = () => { hadProgress = true; armStall(45_000) }
       let r, err
       const feedback = retryWith?.modelId === info.id ? retryWith : null
       const callStarted = Date.now()
-      try { r = await runSlot(chat, reply, info, upto, attempt.signal, { useSession: !claudeTried, feedback }) } catch (e) { err = e } finally { clearTimeout(timer); signal.removeEventListener('abort', onStop) }
+      try { r = await runSlot(chat, reply, info, upto, attempt.signal, { useSession: !claudeTried, feedback, onProgress }) } catch (e) { err = e } finally { clearTimeout(timer); clearTimeout(stallTimer); signal.removeEventListener('abort', onStop) }
       if (r) budget.record({ modelId: info.id, isCloud: info.kind !== 'ollama', inputTokens, outputTokens, usage: r.usage, actualCostUsd: r.cost, elapsedMs: Date.now() - callStarted })
       if (signal.aborted) { reply.stopped = true; if (ac.pauseRequested) reply.paused = true; break }
-      if (timedOut) err = new Error(`No answer after ${mins} minute${mins === 1 ? '' : 's'}`)
+      if (stalled) err = new Error(hadProgress ? 'Stalled with no new output for 45 seconds' : 'No response started within 60 seconds')
+      else if (timedOut) err = new Error(`No answer after ${mins} minute${mins === 1 ? '' : 's'}`)
       if (err || !r?.text?.trim() || r.aborted) {
         const wait = cooldown(err?.message || '')
         if (wait) { backendCooldowns.set(key, Date.now() + wait); saveBackendCooldowns() }
@@ -1108,24 +1126,44 @@ async function autoAnswer(chat, reply, ac) {
         reply.text = ''
         reason = `${info.label} couldn't answer: ${err?.message || 'it returned nothing'}`
         reply.auto.steps.push({ modelId: info.id, outcome: 'failed', errorType: classifyBackendError(err?.message || ''), cooldownUntil: wait ? Date.now() + wait : null, note: err?.message || 'Empty answer' })
+        retryWith = null
         i++; continue
       }
       finishSlot(reply, r, started)
       if (backendCooldowns.delete(key)) saveBackendCooldowns()
       if (reply.outputs.length) break // Do not repeat a task that has already written files.
       const last = i === route.list.length - 1
-      if ((!getSettings().autoCheck && !reviewRequired) || (last && !reviewRequired) || (info.kind === 'claude' && !reviewRequired)) break
+
+      // 1. Instant (<1 ms, 0 VRAM swap) deterministic check on every non-final answer.
+      const toolLog = info.kind === 'ollama' ? (reply.activity || []).filter(a => !/^Checking /.test(a)).join('; ') : null
+      const det = A.deterministicCheck(reply.text, { folders: usesFolder(info, effective(chat)), toolLog })
+      if (!det.adequate && !last) {
+        reason = `${info.label}'s answer fell short: ${det.problem}`
+        reply.auto.steps.push({ modelId: info.id, outcome: 'fell short', note: det.problem, text: reply.text, outputs: reply.outputs })
+        // Only retry the SAME local model (still warm in VRAM!) when it made a fixable tool-use slip.
+        if (det.retrySameModel && info.kind === 'ollama' && !retryWith) {
+          retryWith = { modelId: info.id, text: reply.text, problem: det.problem }
+          step(`Nudging ${info.label} to use its tools`)
+          continue
+        }
+        retryWith = null
+        i++; continue
+      }
+
+      // 2. Second-model LLM check: reserved for high-risk/complex tasks, or non-simple local answers when autoCheck is on.
+      // Never swap VRAM to check a simple local answer or re-check Gemini/ChatGPT/Claude unless high-risk reviewRequired is set.
+      const needsLlmCheck = reviewRequired || (getSettings().autoCheck && !last && info.kind === 'ollama' && route.level !== 'simple')
+      if (!needsLlmCheck) break
       step(`Checking ${info.label}'s answer`)
       const v = await autoVerdict(chat, question, reply.text, signal, info, [...reply.activity], budget)
       if (signal.aborted) break
-      if (v.reviewerId) reply.auto.review = { agentId: 'quality-reviewer', modelId: v.reviewerId, reason: 'Independent local review of the answer.' }
+      if (v.reviewerId) reply.auto.review = { agentId: 'scientific-reviewer', modelId: v.reviewerId, reason: 'Independent local review of the answer.' }
       if (v.reviewSkipped) reply.auto.reviewSkipped = v.reviewSkipped
       if (v.reviewSkipped && reviewRequired) reply.auto.humanReviewRequired = true
       if (v.adequate !== false) { reply.auto.checked = !v.reviewSkipped; break }
       reason = `${info.label}'s answer fell short: ${v.problem || 'the check failed it'}`
       reply.auto.steps.push({ modelId: info.id, outcome: 'fell short', note: v.problem || '', text: reply.text, outputs: reply.outputs })
-      // A local model gets one more try with the check's note before Auto moves up.
-      if (info.kind === 'ollama' && !retryWith) { retryWith = { modelId: info.id, text: reply.text, problem: v.problem || 'it fell short.' }; step(`Asking ${info.label} to try again`); continue }
+      // Punt immediately to the next stronger model rather than swapping VRAM twice to retry a weaker local model.
       retryWith = null
       i++
     }
