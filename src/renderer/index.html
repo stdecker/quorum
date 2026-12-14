@@ -2,7 +2,7 @@
 <html lang="en" data-theme="dark" data-accent="teal" data-size="normal">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: file:; connect-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: file:; frame-src file:; object-src file:; connect-src 'none'">
   <title>Quorum</title>
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -78,16 +78,24 @@
     <div class="split-divider hidden" id="splitDivider" title="Drag to resize"></div>
     <aside class="workbench hidden" id="workbenchPane" aria-label="Code, data, and document workbench">
       <div class="wb-head">
-        <select id="wbFileSelect" title="Files in the active workspace folder"></select>
-        <button class="icon-btn" id="wbRefreshBtn" title="Refresh workspace files"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></button>
-        <button class="btn" id="wbNewBtn" title="Create a new script, CSV, Markdown, or Word file">+ New</button>
+        <button class="btn" id="wbPickFileBtn" title="Open any file anywhere on your computer">Open...</button>
+        <button class="btn" id="wbPickFolderBtn" title="Browse any folder on your computer">Folder...</button>
+        <select id="wbFileSelect" title="Attached files and files in the browsed folder"></select>
+        <button class="icon-btn" id="wbRefreshBtn" title="Refresh file list"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></button>
+        <button class="btn" id="wbNewBtn" title="Create a new script, CSV, Markdown, or Word file in the current folder">+ New</button>
         <button class="icon-btn" id="wbOpenExtBtn" title="Open in default desktop app"><svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></button>
         <button class="icon-btn" id="wbCloseBtn" title="Close Workbench"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div class="wb-folder-bar" id="wbFolderBar">
+        <span class="muted small-print" id="wbFolderPath"></span>
+        <span class="spacer"></span>
+        <button class="btn quiet-btn hidden" id="wbSyncChatCwd" title="Set this folder as the chat's working folder too">Use for chat</button>
+        <button class="btn quiet-btn hidden" id="wbResetFolder" title="Return to the chat's folder">Reset</button>
       </div>
       <div class="wb-banner hidden" id="wbBanner"></div>
       <div class="wb-toolbar hidden" id="wbToolbar"></div>
       <div class="wb-body" id="wbBody">
-        <div class="wb-empty muted small-print">Select a script (.py, .R, .js), spreadsheet (.csv, .xlsx), Word doc (.docx), slide deck (.pptx), or figure from your workspace above — or click <b>+ New</b> to create one.<br><br>Both you and the chat agent can edit the open file collaboratively.</div>
+        <div class="wb-empty muted small-print">Click <b>Open...</b> to open any file on your PC (script, CSV, Excel, Word, PowerPoint, PDF, or figure), click <b>Folder...</b> to browse any directory, drop a file here, or click any attached file in the chat.<br><br>Both you and the chat agent can edit open files collaboratively.</div>
       </div>
       <div class="wb-output hidden" id="wbOutput"></div>
     </aside>

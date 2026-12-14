@@ -12,6 +12,7 @@ const CSV_EXT = /\.(csv|tsv)$/i
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|svg)$/i
 const MAX_TEXT_BYTES = 2 * 1024 * 1024
 const MAX_OFFICE_BYTES = 50 * 1024 * 1024
+const MAX_PDF_BYTES = 150 * 1024 * 1024
 const MAX_PREVIEW_ROWS = 250
 
 const decodeXml = text => String(text || '').replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (_, e) => {
@@ -22,11 +23,26 @@ const decodeXml = text => String(text || '').replace(/&(#x[0-9a-f]+|#\d+|amp|lt|
 const hashBytes = buf => crypto.createHash('sha256').update(buf).digest('hex')
 const within = (base, abs) => { const r = path.relative(base, abs); return r !== '..' && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r) }
 
-function resolveWorkspaceFile(root, filePath, { mustExist = true } = {}) {
-  if (!root || !fs.existsSync(root)) throw new Error('Authorized workspace folder does not exist')
-  const realRoot = fs.realpathSync(root)
-  const abs = path.resolve(realRoot, filePath || '')
-  if (!within(realRoot, abs)) throw new Error('File is outside the authorized workspace folder')
+function normalizeRoots(roots) {
+  const list = Array.isArray(roots) ? roots : [roots]
+  const dirs = [], files = []
+  for (const r of list) {
+    if (!r || typeof r !== 'string') continue
+    try {
+      const real = fs.realpathSync(r)
+      const st = fs.statSync(real)
+      if (st.isDirectory()) dirs.push(real)
+      else if (st.isFile()) files.push(real)
+    } catch {}
+  }
+  return { dirs: [...new Set(dirs)], files: [...new Set(files)] }
+}
+
+function resolveWorkspaceFile(roots, filePath, { mustExist = true } = {}) {
+  const { dirs, files } = normalizeRoots(roots)
+  if (!dirs.length && !files.length) throw new Error('No authorized workspace folder or file is available')
+  const primaryRoot = dirs[0] || path.dirname(files[0])
+  const abs = path.isAbsolute(filePath || '') ? path.resolve(filePath) : path.resolve(primaryRoot, filePath || '')
   let ancestor = abs
   while (!fs.existsSync(ancestor)) {
     try { if (fs.lstatSync(ancestor).isSymbolicLink()) throw new Error('Symbolic link is not allowed') } catch (e) { if (e.code !== 'ENOENT') throw e }
@@ -35,16 +51,21 @@ function resolveWorkspaceFile(root, filePath, { mustExist = true } = {}) {
     ancestor = parent
   }
   const actual = path.resolve(fs.realpathSync(ancestor), path.relative(ancestor, abs))
-  if (!within(realRoot, actual)) throw new Error('File resolves outside the authorized workspace folder')
+  const matchingDir = dirs.find(d => within(d, actual))
+  const matchingFile = files.find(f => f.toLowerCase() === actual.toLowerCase())
+  if (!matchingDir && !matchingFile) throw new Error('File is outside the authorized workspace folders')
   if (mustExist) {
     const st = fs.lstatSync(abs)
     if (!st.isFile() || st.isSymbolicLink()) throw new Error('Target must be a regular file, not a symbolic link')
   }
-  return { abs: actual, rel: path.relative(realRoot, actual).split(path.sep).join('/'), root: realRoot }
+  const relBase = matchingDir || path.dirname(actual)
+  const rel = matchingDir ? path.relative(relBase, actual).split(path.sep).join('/') : path.basename(actual)
+  return { abs: actual, rel, root: relBase }
 }
 
 function classifyKind(file) {
   const ext = path.extname(file).toLowerCase()
+  if (ext === '.pdf') return 'pdf'
   if (ext === '.docx') return 'docx'
   if (ext === '.xlsx') return 'xlsx'
   if (ext === '.pptx') return 'pptx'
@@ -268,11 +289,16 @@ function parsePptxSlides(buf, filePath) {
   })
 }
 
-function readWorkbenchFile(root, filePath) {
-  const { abs, rel } = resolveWorkspaceFile(root, filePath, { mustExist: true })
+function readWorkbenchFile(roots, filePath) {
+  const { abs, rel } = resolveWorkspaceFile(roots, filePath, { mustExist: true })
   const st = fs.statSync(abs)
   const ext = path.extname(abs).toLowerCase()
   const kind = classifyKind(abs)
+  if (kind === 'pdf') {
+    if (st.size > MAX_PDF_BYTES) throw new Error('PDF exceeds 150 MB preview limit')
+    const buf = fs.readFileSync(abs)
+    return { kind, path: abs, rel, name: path.basename(abs), ext, bytes: st.size, mtimeMs: st.mtimeMs, sha256: hashBytes(buf) }
+  }
   if (kind === 'image') {
     const buf = fs.readFileSync(abs)
     return { kind, path: abs, rel, name: path.basename(abs), ext, bytes: st.size, mtimeMs: st.mtimeMs, sha256: hashBytes(buf) }

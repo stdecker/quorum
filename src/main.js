@@ -53,6 +53,7 @@ const PROJECTS = () => path.join(USER(), 'projects.json')
 const MAX_FILE_CHARS = 90_000
 const running = new ConversationTaskRegistry() // independent AbortController per conversation
 const pulls = new Map() // model name -> AbortController
+const workbenchExtraRoots = new Set() // folders/files explicitly opened by the user in the Workbench this session
 let win
 let activeChatId = null
 let completionDot
@@ -462,7 +463,8 @@ async function runSlot(chat, slot, info, upto, signal, { useSession, feedback = 
   const onText = t => { slot.text = t; const now = Date.now(); if (now - lastPush > 50) { lastPush = now; push() } }
   const onActivity = a => { slot.activity.push(a); push() }
   const onFile = f => { if (!slot.outputs.includes(f)) slot.outputs.push(f); push(); send('workbench:fileChanged', { chatId: chat.id, path: f }) }
-  const activeFileNote = question?.activeFile ? `Active file open in the user's Workbench pane: ${question.activeFile}. When the user refers to "this script", "this file", "this sheet", "this document", or "this deck", inspect and work on that file directly using your tools.` : ''
+  const activeFileDir = (question?.activeFile && path.isAbsolute(question.activeFile) && fs.existsSync(question.activeFile)) ? path.dirname(question.activeFile) : null
+  const activeFileNote = question?.activeFile ? `Active file open in the user's Workbench pane: ${question.activeFile}. When the user refers to "this script", "this file", "this sheet", "this document", "this PDF", or "this deck", inspect and work on that file directly using your tools.` : ''
 
   if (info.kind === 'missing') throw new Error(`The model "${info.id}" isn't available any more. Pick another one.`)
   if (images.length && !info.vision && info.kind !== 'codex') {
@@ -476,7 +478,7 @@ async function runSlot(chat, slot, info, upto, signal, { useSession, feedback = 
   if (info.kind === 'ollama') {
     const big = (question.files || []).find(f => !f.image && f.chars > MAX_FILE_CHARS)
     if (big) throw new Error(`${big.name} is ${big.chars.toLocaleString()} characters, too long for ${info.label}. Use a Claude model for long files.`)
-    const extra = typedDirsFor(chat, upto)
+    const extra = [...typedDirsFor(chat, upto), ...(activeFileDir ? [activeFileDir] : [])]
     const isProject = d => ['.git', 'package.json', 'pyproject.toml'].some(f => fs.existsSync(path.join(d, f)))
     const projects = extra.filter(isProject)
     // A project the user pointed to becomes the working folder, so relative paths mean its files.
@@ -507,14 +509,14 @@ async function runSlot(chat, slot, info, upto, signal, { useSession, feedback = 
   }
   if (info.kind === 'claude') {
     const r = await B.runClaude({ model: info.model, prompt: claudePrompt(chat, upto, { useSession }), sessionId: useSession ? chat.claudeSessionId : null,
-      cwd: eff.cwd, extraDirs: [...typedDirsFor(chat, upto), ...skillDirs], level: permission, connectors: getSettings().connectors, system: [eff.instructions, activeFileNote, ...skillInstructions, skillWorkspaceNote].filter(Boolean).join('\n\n'), onText, onActivity, onFile, signal })
+      cwd: eff.cwd, extraDirs: [...typedDirsFor(chat, upto), ...(activeFileDir ? [activeFileDir] : []), ...skillDirs], level: permission, connectors: getSettings().connectors, system: [eff.instructions, activeFileNote, ...skillInstructions, skillWorkspaceNote].filter(Boolean).join('\n\n'), onText, onActivity, onFile, signal })
     if (useSession && r.sessionId) { chat.claudeSessionId = r.sessionId; chat.claudeSyncedCount = upto + 1 }
     return r
   }
   const turns = historyTurns(chat, upto, { vision: false })
   if (selectedSkills.length) turns[turns.length - 1].content = `Use the ${selectedSkills.map(s => s.name).join(', ')} skill workflow.\n\n${turns.at(-1).content}`
   return B.runCli({ kind: info.kind, turns, system: [eff.instructions, activeFileNote, ...skillInstructions, skillWorkspaceNote].filter(Boolean).join('\n\n'), images: info.kind === 'codex' ? images.map(f => f.path) : [],
-    ...(usesFolder(info, eff) ? { folder: eff.cwd, extraDirs: [...typedDirsFor(chat, upto), ...skillDirs], level: permission } : {}),
+    ...(usesFolder(info, eff) ? { folder: eff.cwd, extraDirs: [...typedDirsFor(chat, upto), ...(activeFileDir ? [activeFileDir] : []), ...skillDirs], level: permission } : {}),
     onText, signal, userData: USER() })
   } finally { for (const stage of skillStages) stage.cleanup() }
 }
@@ -1689,39 +1691,94 @@ app.whenReady().then(() => {
     return r.canceled ? null : r.filePaths[0]
   })
   const workbenchRuns = new Map()
-  const workbenchContext = ({ chatId, projectId } = {}) => {
+  const workbenchContext = ({ chatId, projectId, folder } = {}) => {
     const c = chatId ? loadChat(chatId) : null
-    if (c) { const eff = effective(c); return { cwd: eff.cwd, project: eff.project, pythonVenv: eff.pythonVenv } }
-    const p = getProject(projectId)
-    return { cwd: p?.cwd || getSettings().defaultCwd, project: p, pythonVenv: p?.pythonVenv || null }
+    const eff = c ? effective(c) : null
+    const p = eff?.project || getProject(projectId)
+    const chatCwd = eff?.cwd || p?.cwd || getSettings().defaultCwd
+    const activeDir = (folder && fs.existsSync(folder)) ? folder : chatCwd
+    const attachedFiles = []
+    if (c) {
+      for (const m of c.messages || []) {
+        for (const f of m.files || []) if (f?.path && fs.existsSync(f.path)) attachedFiles.push(f.path)
+        for (const f of m.outputs || []) if (typeof f === 'string' && fs.existsSync(f)) attachedFiles.push(f)
+        for (const a of m.answers || []) for (const f of a.outputs || []) if (typeof f === 'string' && fs.existsSync(f)) attachedFiles.push(f)
+      }
+    }
+    const roots = [activeDir, chatCwd, ...workbenchExtraRoots, ...attachedFiles]
+    return { cwd: activeDir, chatCwd, roots, attachedFiles: [...new Set(attachedFiles)], project: p, pythonVenv: eff?.pythonVenv || p?.pythonVenv || null }
   }
   handle('workbench:list', arg => {
-    const { cwd } = workbenchContext(arg)
-    return { cwd, files: Workbench.listWorkspaceFiles(cwd) }
+    const { cwd, chatCwd, attachedFiles } = workbenchContext(arg)
+    const attached = attachedFiles.map(file => {
+      try {
+        const st = fs.statSync(file)
+        return { path: file, rel: path.basename(file), name: path.basename(file), ext: path.extname(file).toLowerCase(), kind: Workbench.classifyKind(file), bytes: st.size, mtimeMs: st.mtimeMs, attached: true }
+      } catch { return null }
+    }).filter(Boolean)
+    return { cwd, chatCwd, files: Workbench.listWorkspaceFiles(cwd), attached }
+  })
+  handle('workbench:pickFolder', async () => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] })
+    if (r.canceled || !r.filePaths[0]) return null
+    const folder = r.filePaths[0]
+    workbenchExtraRoots.add(folder)
+    return { folder, files: Workbench.listWorkspaceFiles(folder) }
+  })
+  handle('workbench:pickFile', async arg => {
+    const ctx = workbenchContext(arg)
+    const r = await dialog.showOpenDialog(win, {
+      defaultPath: fs.existsSync(ctx.cwd) ? ctx.cwd : os.homedir(),
+      properties: ['openFile'],
+      filters: [
+        { name: 'Scripts, Data, Docs, Slides & PDFs', extensions: ['py', 'r', 'R', 'js', 'ts', 'md', 'txt', 'json', 'yaml', 'yml', 'sql', 'csv', 'tsv', 'xlsx', 'docx', 'pptx', 'pdf', 'png', 'jpg', 'jpeg', 'svg', 'webp'] },
+        { name: 'All files', extensions: ['*'] },
+      ],
+    })
+    if (r.canceled || !r.filePaths[0]) return null
+    const file = r.filePaths[0]
+    workbenchExtraRoots.add(file)
+    workbenchExtraRoots.add(path.dirname(file))
+    return Workbench.readWorkbenchFile([...ctx.roots, file, path.dirname(file)], file)
+  })
+  handle('workbench:openExternalPath', arg => {
+    const file = String(arg?.file || '')
+    if (!file || !path.isAbsolute(file) || !fs.existsSync(file)) throw new Error('File not found')
+    const st = fs.lstatSync(file)
+    if (!st.isFile() || st.isSymbolicLink()) throw new Error('Select a regular file')
+    workbenchExtraRoots.add(file)
+    workbenchExtraRoots.add(path.dirname(file))
+    const ctx = workbenchContext(arg)
+    return Workbench.readWorkbenchFile([...ctx.roots, file, path.dirname(file)], file)
   })
   handle('workbench:read', arg => {
-    const { cwd } = workbenchContext(arg)
-    return Workbench.readWorkbenchFile(cwd, arg.file)
+    const { roots } = workbenchContext(arg)
+    return Workbench.readWorkbenchFile(roots, arg.file)
+  })
+  handle('workbench:pdfText', async arg => {
+    const { roots } = workbenchContext(arg)
+    const { abs } = Workbench.resolveWorkspaceFile(roots, arg.file, { mustExist: true })
+    return { path: abs, text: await extractText(abs) }
   })
   handle('workbench:save', arg => {
-    const { cwd } = workbenchContext(arg)
-    return Workbench.saveWorkbenchFile(cwd, arg.file, arg.content, { expectedSha256: arg.expectedSha256 || null, force: !!arg.force })
+    const { roots } = workbenchContext(arg)
+    return Workbench.saveWorkbenchFile(roots, arg.file, arg.content, { expectedSha256: arg.expectedSha256 || null, force: !!arg.force })
   })
   handle('workbench:create', arg => {
     const { cwd } = workbenchContext(arg)
     return Workbench.createWorkbenchFile(cwd, arg.relPath, arg.initialContent || '')
   })
   handle('workbench:editDocx', arg => {
-    const { cwd } = workbenchContext(arg)
-    const { abs } = Workbench.resolveWorkspaceFile(cwd, arg.file, { mustExist: true })
+    const { roots } = workbenchContext(arg)
+    const { abs } = Workbench.resolveWorkspaceFile(roots, arg.file, { mustExist: true })
     const results = {}
     if (Array.isArray(arg.replacements) && arg.replacements.length) results.replacements = editDocx(abs, arg.replacements)
     if (Array.isArray(arg.operations) && arg.operations.length) results.structure = editDocxStructure(abs, arg.operations)
-    return { ...results, doc: Workbench.readWorkbenchFile(cwd, abs) }
+    return { ...results, doc: Workbench.readWorkbenchFile(roots, abs) }
   })
   handle('workbench:runScript', async arg => {
-    const { cwd, pythonVenv } = workbenchContext(arg)
-    const { abs } = Workbench.resolveWorkspaceFile(cwd, arg.file, { mustExist: true })
+    const { roots, pythonVenv } = workbenchContext(arg)
+    const { abs, root } = Workbench.resolveWorkspaceFile(roots, arg.file, { mustExist: true })
     const key = arg.chatId || 'default'
     if (workbenchRuns.has(key)) throw new Error('A workbench script is already running. Cancel it first.')
     const ac = new AbortController()
@@ -1729,7 +1786,7 @@ app.whenReady().then(() => {
     try {
       return await runScientificScript({
         scriptPath: abs,
-        workspaceRoot: cwd,
+        workspaceRoot: root,
         projectVenv,
         inputs: Array.isArray(arg.inputs) ? arg.inputs : [],
         python: getSettings().pythonPath || 'python',

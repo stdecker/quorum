@@ -103,6 +103,21 @@ test('Workbench reads and parses CSV, Excel .xlsx, Word .docx, and PowerPoint .p
   assert.match(pptxDoc.slides[0].notes, /primary endpoint/)
   assert.equal(pptxDoc.slides[0].thumbPath, thumb1)
 
+  // 5. PDF support + multi-root / explicitly authorized external file access
+  const extraDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quorum-wb-extra-'))
+  const blockedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quorum-wb-blocked-'))
+  t.after(() => { fs.rmSync(extraDir, { recursive: true, force: true }); fs.rmSync(blockedDir, { recursive: true, force: true }) })
+  const pdfPath = path.join(extraDir, 'paper.pdf')
+  const blockedPath = path.join(blockedDir, 'nope.txt')
+  fs.writeFileSync(pdfPath, '%PDF-1.4\n% synthetic pdf\n', 'utf8')
+  fs.writeFileSync(blockedPath, 'private', 'utf8')
+
+  const pdfDoc = readWorkbenchFile([ws, pdfPath], pdfPath)
+  assert.equal(pdfDoc.kind, 'pdf')
+  assert.equal(pdfDoc.name, 'paper.pdf')
+  assert.throws(() => readWorkbenchFile([ws, pdfPath], blockedPath), /outside the authorized workspace/)
+  assert.ok(listWorkspaceFiles(extraDir).some(f => f.kind === 'pdf'))
+
   const listed = listWorkspaceFiles(ws)
   assert.ok(listed.some(f => f.kind === 'csv'))
   assert.ok(listed.some(f => f.kind === 'xlsx'))

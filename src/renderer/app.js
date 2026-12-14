@@ -456,7 +456,12 @@ function renderMsg(m, isLast) {
     const docs = (m.files || []).filter(f => !f.image)
     if (docs.length) {
       const f = el('div', 'files')
-      docs.forEach(x => { const c = el('span', 'file-chip link', `${ICON.file}<span title="${esc(x.path)}">${esc(x.name)}</span>`); c.onclick = () => window.hub.openFile(x.path); f.appendChild(c) })
+      docs.forEach(x => {
+        const c = el('span', 'file-chip link', `${ICON.file}<span title="${esc(x.path)} (click to open in Workbench)">${esc(x.name)}</span>`)
+        c.onclick = () => openInWorkbench(x.path)
+        const ext = el('button', '', ICON.open); ext.title = 'Open in default app'; ext.onclick = e => { e.stopPropagation(); window.hub.openFile(x.path) }
+        c.appendChild(ext); f.appendChild(c)
+      })
       n.appendChild(f)
     }
     if (m.skill) n.appendChild(el('div', 'skill-used', `${ICON.skill}${esc(m.skill)}`))
@@ -762,8 +767,9 @@ function renderComposer() {
   const att = $('#attachments'); att.innerHTML = ''
   state.files.forEach((p, i) => {
     const isImg = IMG.test(p)
-    const chip = el('span', 'file-chip' + (isImg ? ' img' : ''), isImg ? `<img src="${fileUrl(p)}" alt=""><span title="${esc(p)}">${esc(baseName(p))}</span>` : `${ICON.file}<span title="${esc(p)}">${esc(baseName(p))}</span>`)
-    const x = el('button', '', ICON.x); x.title = 'Remove'; x.onclick = () => { state.files.splice(i, 1); renderComposer() }
+    const chip = el('span', 'file-chip link' + (isImg ? ' img' : ''), isImg ? `<img src="${fileUrl(p)}" alt=""><span title="${esc(p)} (click to preview in Workbench)">${esc(baseName(p))}</span>` : `${ICON.file}<span title="${esc(p)} (click to preview in Workbench)">${esc(baseName(p))}</span>`)
+    chip.onclick = () => openInWorkbench(p)
+    const x = el('button', '', ICON.x); x.title = 'Remove'; x.onclick = e => { e.stopPropagation(); state.files.splice(i, 1); renderComposer() }
     chip.appendChild(x); att.appendChild(chip)
   })
 }
@@ -781,7 +787,7 @@ async function doSend(text, files, skill) {
   try {
     if (!state.chat) state.chat = await window.hub.createChat({ modelId: state.modelId, projectId: state.newProjectId })
     runningChats.add(state.chat.id)
-    await window.hub.send({ chatId: state.chat.id, text, files, modelId: state.modelId, quorum, skill, deck, activeFile: (wbState.open && wbState.active) ? wbState.active.rel : null })
+    await window.hub.send({ chatId: state.chat.id, text, files, modelId: state.modelId, quorum, skill, deck, activeFile: (wbState.open && wbState.active) ? wbState.active.path : null })
     $('#dkFresh').checked = false
     state.chat = await window.hub.getChat(state.chat.id)
     state.newProjectId = null
@@ -1356,8 +1362,8 @@ async function showMissionRun(runId) {
 }
 
 // ---------- Split-Pane Collaborative Workbench ----------
-const wbState = { open: false, cwd: '', files: [], active: null, dirty: false, running: false, csvRaw: false, xlsxSheet: 0 }
-const wbCtx = () => ({ chatId: state.chat?.id || null, projectId: state.chat?.projectId || state.newProjectId || null })
+const wbState = { open: false, folder: null, cwd: '', chatCwd: '', files: [], attached: [], active: null, dirty: false, running: false, csvRaw: false, xlsxSheet: 0, pdfTextMode: false, pdfTextCache: null }
+const wbCtx = () => ({ chatId: state.chat?.id || null, projectId: state.chat?.projectId || state.newProjectId || null, folder: wbState.folder || null })
 
 async function toggleWorkbench(force = null) {
   wbState.open = force === null ? !wbState.open : !!force
@@ -1369,14 +1375,42 @@ async function toggleWorkbench(force = null) {
 
 async function openInWorkbench(filePath) {
   await toggleWorkbench(true)
-  await loadWorkbenchFile(filePath)
+  try {
+    const doc = await window.hub.workbenchOpenPath({ ...wbCtx(), file: filePath })
+    wbState.active = doc
+    wbState.dirty = false
+    wbState.xlsxSheet = 0
+    wbState.pdfTextMode = false
+    wbState.pdfTextCache = null
+    $('#wbBanner').classList.add('hidden')
+    await refreshWorkbenchList(true)
+    renderWorkbench()
+  } catch (e) { toast(errText(e), 6000) }
 }
 
 async function refreshWorkbenchList(keepSelection = true) {
   try {
     const res = await window.hub.workbenchList(wbCtx())
     wbState.cwd = res.cwd || ''
+    wbState.chatCwd = res.chatCwd || ''
     wbState.files = res.files || []
+    // Merge chat attachments/outputs with currently staged composer files and the active external file.
+    const extraSeen = new Map()
+    for (const a of res.attached || []) extraSeen.set(a.path.toLowerCase(), a)
+    for (const p of state.files || []) {
+      if (!extraSeen.has(p.toLowerCase())) extraSeen.set(p.toLowerCase(), { path: p, rel: baseName(p), name: baseName(p), attached: true })
+    }
+    if (wbState.active && !wbState.files.some(f => f.path.toLowerCase() === wbState.active.path.toLowerCase()) && !extraSeen.has(wbState.active.path.toLowerCase())) {
+      extraSeen.set(wbState.active.path.toLowerCase(), { path: wbState.active.path, rel: wbState.active.name, name: wbState.active.name, attached: true })
+    }
+    wbState.attached = [...extraSeen.values()]
+
+    const differentFolder = !!(wbState.folder && wbState.chatCwd && wbState.cwd.toLowerCase() !== wbState.chatCwd.toLowerCase())
+    $('#wbFolderPath').textContent = wbState.cwd || ''
+    $('#wbFolderPath').title = wbState.cwd || ''
+    $('#wbSyncChatCwd').classList.toggle('hidden', !differentFolder)
+    $('#wbResetFolder').classList.toggle('hidden', !wbState.folder)
+
     const sel = $('#wbFileSelect')
     const prev = keepSelection ? (wbState.active?.path || sel.value) : ''
     const groups = [
@@ -1385,16 +1419,22 @@ async function refreshWorkbenchList(keepSelection = true) {
       ['xlsx', 'Excel Workbooks'],
       ['docx', 'Word Documents'],
       ['pptx', 'Slide Decks'],
+      ['pdf', 'PDF Documents'],
       ['image', 'Figures & Images'],
     ]
-    let html = `<option value="">${wbState.files.length ? `Select a file in ${esc(baseName(wbState.cwd) || 'workspace')} (${wbState.files.length})...` : 'No editable/previewable files in folder yet'}</option>`
+    const totalCount = wbState.files.length + wbState.attached.length
+    let html = `<option value="">${totalCount ? `Select a file (${totalCount})...` : 'Click Open... or Folder... to view any file'}</option>`
+    if (wbState.attached.length) {
+      html += `<optgroup label="Attached & Open Files">${wbState.attached.map(f => `<option value="${esc(f.path)}">${esc(f.name)} (${esc(baseName(f.path.replace(/[\\/][^\\/]+$/, '')))})</option>`).join('')}</optgroup>`
+    }
     for (const [kind, label] of groups) {
       const subset = wbState.files.filter(f => f.kind === kind)
       if (!subset.length) continue
       html += `<optgroup label="${label}">${subset.map(f => `<option value="${esc(f.path)}">${esc(f.rel)}</option>`).join('')}</optgroup>`
     }
     sel.innerHTML = html
-    if (prev && wbState.files.some(f => f.path === prev)) sel.value = prev
+    const allPaths = [...wbState.attached.map(f => f.path), ...wbState.files.map(f => f.path)]
+    if (prev && allPaths.includes(prev)) sel.value = prev
   } catch (e) { toast(errText(e), 5000) }
 }
 
@@ -1405,9 +1445,10 @@ async function loadWorkbenchFile(filePath, { silent = false } = {}) {
     wbState.active = doc
     wbState.dirty = false
     wbState.xlsxSheet = 0
+    wbState.pdfTextMode = false
+    wbState.pdfTextCache = null
     $('#wbBanner').classList.add('hidden')
-    if (!wbState.files.some(f => f.path === doc.path)) await refreshWorkbenchList(false)
-    $('#wbFileSelect').value = doc.path
+    await refreshWorkbenchList(true)
     renderWorkbench()
     if (!silent) $('#wbOutput').classList.add('hidden')
   } catch (e) { toast(errText(e), 6000) }
@@ -1590,6 +1631,37 @@ function renderWorkbench() {
         ${sl.notes ? `<details><summary class="muted small-print">Speaker notes</summary><p class="small-print">${esc(sl.notes)}</p></details>` : ''}`)
       card.querySelector('img')?.addEventListener('click', e => lightbox(e.target.src))
       body.appendChild(card)
+    }
+    return
+  }
+
+  if (doc.kind === 'pdf') {
+    const modeBtn = el('button', 'btn', wbState.pdfTextMode ? 'PDF view' : 'Extracted text')
+    modeBtn.onclick = async () => {
+      wbState.pdfTextMode = !wbState.pdfTextMode
+      if (wbState.pdfTextMode && wbState.pdfTextCache === null) {
+        body.innerHTML = '<div class="wb-empty muted small-print">Extracting PDF text...</div>'
+        try { wbState.pdfTextCache = (await window.hub.workbenchPdfText({ ...wbCtx(), file: doc.path })).text || '(no text extracted)' }
+        catch (e) { wbState.pdfTextCache = `Could not extract text: ${errText(e)}` }
+      }
+      renderWorkbench()
+    }
+    const attBtn = el('button', 'btn primary', 'Attach to chat')
+    attBtn.onclick = () => { if (!state.files.includes(doc.path)) { state.files.push(doc.path); renderComposer(); toast(`Attached ${doc.name}`) } }
+    const askBtn = el('button', 'btn', 'Ask chat')
+    askBtn.onclick = () => { if (!state.files.includes(doc.path)) { state.files.push(doc.path); renderComposer() }; sendWorkbenchPrompt(`Summarize key findings, numbers, and limitations from ${doc.name}: `) }
+    const openBtn = el('button', 'btn', 'Open externally')
+    openBtn.onclick = () => window.hub.openFile(doc.path)
+    tb.append(modeBtn, attBtn, askBtn, openBtn, el('span', 'spacer'), metaBadge)
+    if (wbState.pdfTextMode) {
+      const pre = el('textarea', 'wb-editor'); pre.readOnly = true; pre.value = wbState.pdfTextCache || ''
+      body.appendChild(pre)
+    } else {
+      const frame = document.createElement('iframe')
+      frame.className = 'wb-pdf'
+      frame.src = fileUrl(doc.path)
+      frame.title = doc.name
+      body.appendChild(frame)
     }
     return
   }
@@ -2218,8 +2290,48 @@ function wire() {
   $('#workbenchBtn').onclick = () => toggleWorkbench()
   $('#wbCloseBtn').onclick = () => toggleWorkbench(false)
   $('#wbRefreshBtn').onclick = () => refreshWorkbenchList()
+  $('#wbPickFileBtn').onclick = async () => {
+    try {
+      const doc = await window.hub.workbenchPickFile(wbCtx())
+      if (!doc) return
+      wbState.active = doc; wbState.dirty = false; wbState.xlsxSheet = 0; wbState.pdfTextMode = false; wbState.pdfTextCache = null
+      $('#wbBanner').classList.add('hidden')
+      await refreshWorkbenchList(true)
+      renderWorkbench()
+    } catch (e) { toast(errText(e), 6000) }
+  }
+  $('#wbPickFolderBtn').onclick = async () => {
+    try {
+      const res = await window.hub.workbenchPickFolder()
+      if (!res) return
+      wbState.folder = res.folder
+      await refreshWorkbenchList(true)
+      toast(`Workbench browsing ${res.folder}`)
+    } catch (e) { toast(errText(e), 6000) }
+  }
+  $('#wbSyncChatCwd').onclick = async () => {
+    if (!wbState.folder) return
+    const c = await ensureChat()
+    state.chat = await window.hub.updateChat(c.id, { cwd: wbState.folder })
+    renderHeader(); await refreshWorkbenchList(true)
+    toast(`Chat working folder set to ${wbState.folder}`)
+  }
+  $('#wbResetFolder').onclick = async () => {
+    wbState.folder = null
+    await refreshWorkbenchList(true)
+    toast('Workbench synced back to chat folder')
+  }
   $('#wbFileSelect').onchange = e => { if (e.target.value) loadWorkbenchFile(e.target.value) }
   $('#wbOpenExtBtn').onclick = () => { if (wbState.active) window.hub.openFile(wbState.active.path) }
+  // Drag and drop any file directly onto the Workbench pane to open it immediately.
+  const wbPane = $('#workbenchPane')
+  wbPane.addEventListener('dragover', e => { e.preventDefault(); e.stopPropagation(); wbPane.classList.add('drag-over') })
+  wbPane.addEventListener('dragleave', () => wbPane.classList.remove('drag-over'))
+  wbPane.addEventListener('drop', async e => {
+    e.preventDefault(); e.stopPropagation(); wbPane.classList.remove('drag-over')
+    const first = [...(e.dataTransfer?.files || [])].map(f => window.hub.pathOf(f)).find(Boolean)
+    if (first) await openInWorkbench(first)
+  })
   $('#wbNewBtn').onclick = async () => {
     const rel = prompt('New file name inside this workspace (e.g. analysis.py, simulation.R, notes.md, data.csv, draft.docx):', 'analysis.py')
     if (!rel || !rel.trim()) return
@@ -2232,7 +2344,7 @@ function wire() {
       toast(`Created ${doc.rel}`)
     } catch (e) { toast(errText(e), 6000) }
   }
-  const divider = $('#splitDivider'), wbPane = $('#workbenchPane')
+  const divider = $('#splitDivider')
   divider.addEventListener('mousedown', e => {
     e.preventDefault(); divider.classList.add('dragging')
     const onMove = ev => {
