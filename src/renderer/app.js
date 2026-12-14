@@ -130,9 +130,10 @@ function outputsBlock(slot) {
   const chips = el('div', 'out-files')
   for (const f of files.filter(f => !IMG.test(f) || (slot.outputs || []).includes(f))) {
     const c = el('span', 'file-chip out', `${IMG.test(f) ? ICON.image : ICON.file}<span title="${esc(f)}">${esc(baseName(f))}</span>`)
+    const wb = el('button', '', ICON.edit); wb.title = 'Open in Split-Pane Workbench'; wb.onclick = () => openInWorkbench(f)
     const o = el('button', '', ICON.open); o.title = 'Open'; o.onclick = () => window.hub.openFile(f)
     const r = el('button', '', ICON.folder); r.title = 'Show in folder'; r.onclick = () => window.hub.revealFile(f)
-    c.append(o, r); chips.appendChild(c)
+    c.append(wb, o, r); chips.appendChild(c)
   }
   if (chips.children.length) wrap.appendChild(chips)
   return wrap
@@ -308,6 +309,7 @@ async function openChat(id) {
   state.newProjectId = null
   if (chat.isRunning) runningChats.add(id); else runningChats.delete(id)
   renderAll()
+  if (wbState.open) refreshWorkbenchList()
   $('#input').focus()
 }
 function newChat(projectId = null) {
@@ -779,7 +781,7 @@ async function doSend(text, files, skill) {
   try {
     if (!state.chat) state.chat = await window.hub.createChat({ modelId: state.modelId, projectId: state.newProjectId })
     runningChats.add(state.chat.id)
-    await window.hub.send({ chatId: state.chat.id, text, files, modelId: state.modelId, quorum, skill, deck })
+    await window.hub.send({ chatId: state.chat.id, text, files, modelId: state.modelId, quorum, skill, deck, activeFile: (wbState.open && wbState.active) ? wbState.active.rel : null })
     $('#dkFresh').checked = false
     state.chat = await window.hub.getChat(state.chat.id)
     state.newProjectId = null
@@ -1353,6 +1355,333 @@ async function showMissionRun(runId) {
   }
 }
 
+// ---------- Split-Pane Collaborative Workbench ----------
+const wbState = { open: false, cwd: '', files: [], active: null, dirty: false, running: false, csvRaw: false, xlsxSheet: 0 }
+const wbCtx = () => ({ chatId: state.chat?.id || null, projectId: state.chat?.projectId || state.newProjectId || null })
+
+async function toggleWorkbench(force = null) {
+  wbState.open = force === null ? !wbState.open : !!force
+  $('#workbenchPane').classList.toggle('hidden', !wbState.open)
+  $('#splitDivider').classList.toggle('hidden', !wbState.open)
+  $('#workbenchBtn').classList.toggle('on', wbState.open)
+  if (wbState.open) await refreshWorkbenchList()
+}
+
+async function openInWorkbench(filePath) {
+  await toggleWorkbench(true)
+  await loadWorkbenchFile(filePath)
+}
+
+async function refreshWorkbenchList(keepSelection = true) {
+  try {
+    const res = await window.hub.workbenchList(wbCtx())
+    wbState.cwd = res.cwd || ''
+    wbState.files = res.files || []
+    const sel = $('#wbFileSelect')
+    const prev = keepSelection ? (wbState.active?.path || sel.value) : ''
+    const groups = [
+      ['code', 'Code & Scripts'],
+      ['csv', 'CSV / TSV Data'],
+      ['xlsx', 'Excel Workbooks'],
+      ['docx', 'Word Documents'],
+      ['pptx', 'Slide Decks'],
+      ['image', 'Figures & Images'],
+    ]
+    let html = `<option value="">${wbState.files.length ? `Select a file in ${esc(baseName(wbState.cwd) || 'workspace')} (${wbState.files.length})...` : 'No editable/previewable files in folder yet'}</option>`
+    for (const [kind, label] of groups) {
+      const subset = wbState.files.filter(f => f.kind === kind)
+      if (!subset.length) continue
+      html += `<optgroup label="${label}">${subset.map(f => `<option value="${esc(f.path)}">${esc(f.rel)}</option>`).join('')}</optgroup>`
+    }
+    sel.innerHTML = html
+    if (prev && wbState.files.some(f => f.path === prev)) sel.value = prev
+  } catch (e) { toast(errText(e), 5000) }
+}
+
+async function loadWorkbenchFile(filePath, { silent = false } = {}) {
+  if (!filePath) return
+  try {
+    const doc = await window.hub.workbenchRead({ ...wbCtx(), file: filePath })
+    wbState.active = doc
+    wbState.dirty = false
+    wbState.xlsxSheet = 0
+    $('#wbBanner').classList.add('hidden')
+    if (!wbState.files.some(f => f.path === doc.path)) await refreshWorkbenchList(false)
+    $('#wbFileSelect').value = doc.path
+    renderWorkbench()
+    if (!silent) $('#wbOutput').classList.add('hidden')
+  } catch (e) { toast(errText(e), 6000) }
+}
+
+function sendWorkbenchPrompt(promptText) {
+  const inp = $('#input')
+  inp.value = promptText
+  autosize()
+  inp.focus()
+}
+
+function renderWorkbench() {
+  const doc = wbState.active
+  const tb = $('#wbToolbar'), body = $('#wbBody')
+  if (!doc) {
+    tb.classList.add('hidden')
+    body.innerHTML = '<div class="wb-empty muted small-print">Select a script (.py, .R, .js), spreadsheet (.csv, .xlsx), Word doc (.docx), slide deck (.pptx), or figure from your workspace above — or click <b>+ New</b> to create one.<br><br>Both you and the chat agent can edit the open file collaboratively.</div>'
+    return
+  }
+  tb.classList.remove('hidden'); tb.innerHTML = ''; body.innerHTML = ''
+  const metaBadge = el('span', 'muted small-print', `${esc(doc.rel)} · ${(doc.bytes / 1024).toFixed(1)} KB`)
+  const dirtyBadge = el('span', 'wb-dirty' + (wbState.dirty ? '' : ' hidden'), '● Unsaved')
+
+  if (doc.kind === 'code') {
+    const saveBtn = el('button', 'btn primary', 'Save (Ctrl+S)')
+    saveBtn.onclick = () => saveActiveWorkbenchCode()
+    tb.append(saveBtn)
+    if (['.py', '.r'].includes(doc.ext)) {
+      const runBtn = el('button', 'btn', wbState.running ? 'Cancel run' : 'Run in .venv')
+      runBtn.onclick = () => (wbState.running ? window.hub.workbenchCancelScript(wbCtx()) : runActiveWorkbenchScript())
+      tb.append(runBtn)
+    }
+    const askBtn = el('button', 'btn', 'Ask chat')
+    askBtn.onclick = () => sendWorkbenchPrompt(`Review ${doc.rel} and suggest improvements or fix any issues: `)
+    tb.append(askBtn, dirtyBadge, el('span', 'spacer'), metaBadge)
+
+    const ta = el('textarea', 'wb-editor')
+    ta.id = 'wbCodeEditor'
+    ta.spellcheck = false
+    ta.value = doc.content || ''
+    ta.oninput = () => { wbState.dirty = ta.value !== doc.content; dirtyBadge.classList.toggle('hidden', !wbState.dirty) }
+    ta.onkeydown = e => {
+      if (e.key === 'Tab') {
+        e.preventDefault()
+        const s = ta.selectionStart, end = ta.selectionEnd
+        ta.value = ta.value.slice(0, s) + '  ' + ta.value.slice(end)
+        ta.selectionStart = ta.selectionEnd = s + 2
+        ta.dispatchEvent(new Event('input'))
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        saveActiveWorkbenchCode()
+      }
+    }
+    body.appendChild(ta)
+    return
+  }
+
+  if (doc.kind === 'csv') {
+    const saveBtn = el('button', 'btn primary', 'Save CSV')
+    const toggleBtn = el('button', 'btn', wbState.csvRaw ? 'Table view' : 'Raw CSV')
+    toggleBtn.onclick = () => { wbState.csvRaw = !wbState.csvRaw; renderWorkbench() }
+    const askBtn = el('button', 'btn', 'Analyze in chat')
+    askBtn.onclick = () => sendWorkbenchPrompt(`Inspect ${doc.rel} (${doc.totalRows} rows; columns: ${(doc.headers || []).join(', ')}) and write a Python analysis script for: `)
+    tb.append(saveBtn, toggleBtn, askBtn, dirtyBadge, el('span', 'spacer'), el('span', 'muted small-print', `${doc.totalRows} rows × ${(doc.headers || []).length} cols${doc.truncated ? ' (preview capped)' : ''}`))
+    if (wbState.csvRaw) {
+      const ta = el('textarea', 'wb-editor'); ta.id = 'wbCodeEditor'; ta.spellcheck = false; ta.value = doc.content || ''
+      ta.oninput = () => { wbState.dirty = ta.value !== doc.content; dirtyBadge.classList.toggle('hidden', !wbState.dirty) }
+      saveBtn.onclick = () => saveActiveWorkbenchCode()
+      body.appendChild(ta)
+    } else {
+      const wrap = el('div', 'wb-table-wrap')
+      const tbl = el('table', 'wb-table')
+      const thead = el('thead', '', `<tr>${(doc.headers || []).map(h => `<th>${esc(h)}</th>`).join('')}</tr>`)
+      const tbody = el('tbody')
+      ;(doc.rows || []).forEach(r => {
+        const tr = document.createElement('tr')
+        for (let c = 0; c < (doc.headers || []).length; c++) {
+          const td = document.createElement('td')
+          td.contentEditable = !doc.truncated ? 'true' : 'false'
+          td.textContent = r[c] ?? ''
+          td.oninput = () => { wbState.dirty = true; dirtyBadge.classList.remove('hidden') }
+          tr.appendChild(td)
+        }
+        tbody.appendChild(tr)
+      })
+      tbl.append(thead, tbody); wrap.appendChild(tbl); body.appendChild(wrap)
+      saveBtn.onclick = async () => {
+        if (doc.truncated) { toast('Switch to Raw CSV view to edit files with > 250 rows'); return }
+        const delim = doc.delimiter || ','
+        const quote = v => (v.includes(delim) || /["\r\n]/.test(v)) ? `"${v.replace(/"/g, '""')}"` : v
+        const outRows = [doc.headers || []]
+        tbody.querySelectorAll('tr').forEach(tr => outRows.push([...tr.querySelectorAll('td')].map(td => td.textContent)))
+        await saveWorkbenchRaw(outRows.map(r => r.map(quote).join(delim)).join('\r\n') + '\r\n')
+      }
+    }
+    return
+  }
+
+  if (doc.kind === 'xlsx') {
+    const sheets = doc.sheets || []
+    const cur = sheets[wbState.xlsxSheet] || sheets[0]
+    const askBtn = el('button', 'btn', 'Analyze sheet in chat')
+    askBtn.onclick = () => sendWorkbenchPrompt(`Analyze sheet "${cur?.name || 'Sheet1'}" in ${doc.rel} (${cur?.totalRows || 0} rows; header row: ${(cur?.rows?.[0] || []).slice(0, 12).join(', ')}) using Python: `)
+    const openBtn = el('button', 'btn', 'Open in Excel')
+    openBtn.onclick = () => window.hub.openFile(doc.path)
+    tb.append(askBtn, openBtn, el('span', 'spacer'), metaBadge)
+    if (sheets.length > 1) {
+      const tabs = el('div', 'wb-tabs')
+      sheets.forEach((sh, idx) => {
+        const b = el('button', idx === wbState.xlsxSheet ? 'on' : '', `${esc(sh.name)} (${sh.totalRows})`)
+        b.onclick = () => { wbState.xlsxSheet = idx; renderWorkbench() }
+        tabs.appendChild(b)
+      })
+      body.appendChild(tabs)
+    }
+    if (!cur || !cur.rows.length) { body.appendChild(el('div', 'wb-empty muted small-print', 'This worksheet is empty.')); return }
+    const wrap = el('div', 'wb-table-wrap')
+    const tbl = el('table', 'wb-table')
+    tbl.innerHTML = `<thead><tr>${cur.rows[0].map((h, i) => `<th>${esc(h || `Col ${i + 1}`)}</th>`).join('')}</tr></thead>
+      <tbody>${cur.rows.slice(1).map(r => `<tr>${r.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody>`
+    wrap.appendChild(tbl); body.appendChild(wrap)
+    return
+  }
+
+  if (doc.kind === 'docx') {
+    const askBtn = el('button', 'btn', 'Edit with chat')
+    askBtn.onclick = () => sendWorkbenchPrompt(`Review and make formatting-preserving edits to ${doc.rel} using edit_word_document: `)
+    const openBtn = el('button', 'btn', 'Open in Word')
+    openBtn.onclick = () => window.hub.openFile(doc.path)
+    tb.append(askBtn, openBtn, el('span', 'spacer'), metaBadge)
+
+    const editBox = el('div', 'wb-docx-edit')
+    editBox.innerHTML = `<div class="row"><input id="wbDocxFind" placeholder="Exact text to find in Word doc"><input id="wbDocxRep" placeholder="Replacement text"><button class="btn primary" id="wbDocxApply">Replace</button></div>`
+    if (doc.placeholders?.length) {
+      const phRow = el('div', 'small-print muted', `Placeholders found: ${doc.placeholders.map(p => `<code>{{${esc(p)}}}</code>`).join(' ')}`)
+      editBox.appendChild(phRow)
+    }
+    body.appendChild(editBox)
+    editBox.querySelector('#wbDocxApply').onclick = async () => {
+      const find = editBox.querySelector('#wbDocxFind').value, replace = editBox.querySelector('#wbDocxRep').value
+      if (!find) { toast('Enter exact text to replace'); return }
+      try {
+        const res = await window.hub.workbenchEditDocx({ ...wbCtx(), file: doc.path, replacements: [{ find, replace }] })
+        wbState.active = res.doc
+        toast('Updated Word document (formatting preserved, backup saved)')
+        renderWorkbench()
+      } catch (e) { toast(errText(e), 6000) }
+    }
+
+    const preview = el('div', 'wb-doc')
+    const hlPh = s => esc(s).replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, m => `<span class="wb-ph">${m}</span>`)
+    for (const blk of doc.blocks || []) {
+      if (blk.type === 'heading') {
+        const tag = 'h' + Math.min(4, Math.max(1, blk.level || 2))
+        preview.appendChild(el(tag, '', hlPh(blk.text)))
+      } else if (blk.type === 'table') {
+        const t = el('table', 'wb-table')
+        t.innerHTML = blk.rows.map((r, ri) => `<tr>${r.map(c => ri === 0 ? `<th>${hlPh(c)}</th>` : `<td>${hlPh(c)}</td>`).join('')}</tr>`).join('')
+        preview.appendChild(t)
+      } else {
+        preview.appendChild(el('p', '', hlPh(blk.text)))
+      }
+    }
+    if (!(doc.blocks || []).length) preview.appendChild(el('p', 'muted small-print', 'Empty Word document.'))
+    body.appendChild(preview)
+    return
+  }
+
+  if (doc.kind === 'pptx') {
+    const askBtn = el('button', 'btn', 'Revise deck in chat')
+    askBtn.onclick = () => sendWorkbenchPrompt(`Review slide deck ${doc.rel} (${(doc.slides || []).length} slides) and suggest revisions: `)
+    const openBtn = el('button', 'btn', 'Open in PowerPoint')
+    openBtn.onclick = () => window.hub.openFile(doc.path)
+    tb.append(askBtn, openBtn, el('span', 'spacer'), el('span', 'muted small-print', `${(doc.slides || []).length} slides`))
+    for (const sl of doc.slides || []) {
+      const card = el('div', 'wb-slide-card', `<div class="lm-head"><b>Slide ${sl.number}: ${esc(sl.title)}</b></div>
+        ${sl.thumbPath ? `<img src="${fileUrl(sl.thumbPath)}" alt="Slide ${sl.number}" loading="lazy">` : ''}
+        ${sl.body.length ? `<ul>${sl.body.map(line => `<li>${esc(line)}</li>`).join('')}</ul>` : ''}
+        ${sl.notes ? `<details><summary class="muted small-print">Speaker notes</summary><p class="small-print">${esc(sl.notes)}</p></details>` : ''}`)
+      card.querySelector('img')?.addEventListener('click', e => lightbox(e.target.src))
+      body.appendChild(card)
+    }
+    return
+  }
+
+  if (doc.kind === 'image') {
+    const attBtn = el('button', 'btn primary', 'Attach to chat')
+    attBtn.onclick = () => { if (!state.files.includes(doc.path)) { state.files.push(doc.path); renderComposer(); toast(`Attached ${doc.name}`) } }
+    tb.append(attBtn, el('span', 'spacer'), metaBadge)
+    const view = el('div', 'wb-img-view', `<img src="${fileUrl(doc.path)}?t=${Math.floor(doc.mtimeMs)}" alt="${esc(doc.name)}"><span class="muted small-print">${esc(doc.rel)}</span>`)
+    view.querySelector('img').onclick = e => lightbox(e.target.src)
+    body.appendChild(view)
+  }
+}
+
+async function saveWorkbenchRaw(content, force = false) {
+  const doc = wbState.active
+  if (!doc) return
+  try {
+    const res = await window.hub.workbenchSave({ ...wbCtx(), file: doc.path, content, expectedSha256: doc.sha256, force })
+    if (res.conflict) {
+      const banner = $('#wbBanner')
+      banner.classList.remove('hidden')
+      banner.innerHTML = '<span>This file was updated on disk (likely by the agent).</span><div class="row"><button class="btn" id="wbReloadDisk">Reload disk</button><button class="btn danger" id="wbForceSave">Overwrite with mine</button></div>'
+      banner.querySelector('#wbReloadDisk').onclick = () => loadWorkbenchFile(doc.path)
+      banner.querySelector('#wbForceSave').onclick = () => saveWorkbenchRaw(content, true)
+      return
+    }
+    wbState.dirty = false
+    await loadWorkbenchFile(doc.path, { silent: true })
+    toast(`Saved ${doc.name} (backup created)`)
+  } catch (e) { toast(errText(e), 6000) }
+}
+
+async function saveActiveWorkbenchCode() {
+  const ta = $('#wbCodeEditor')
+  if (!ta) return
+  await saveWorkbenchRaw(ta.value)
+}
+
+async function runActiveWorkbenchScript() {
+  const doc = wbState.active
+  if (!doc || !['.py', '.r'].includes(doc.ext)) return
+  if (wbState.dirty) await saveActiveWorkbenchCode()
+  wbState.running = true
+  renderWorkbench()
+  const out = $('#wbOutput')
+  out.classList.remove('hidden')
+  out.innerHTML = `<div class="muted small-print">Running ${esc(doc.rel)} inside project environment...</div>`
+  try {
+    const res = await window.hub.workbenchRunScript({ ...wbCtx(), file: doc.path })
+    const imgs = (res.artifacts || []).filter(a => IMG.test(a.path))
+    out.innerHTML = `<div class="lm-head"><b>Completed (exit ${res.exitCode}) · ${esc(res.pythonSource || res.runtime)}</b><button class="btn" id="wbSendOut">Send output to chat</button></div>
+      ${res.stdout ? `<pre>${esc(res.stdout.slice(-6000))}</pre>` : '<p class="muted small-print">(no stdout)</p>'}
+      ${res.stderr ? `<pre style="color:var(--danger)">${esc(res.stderr.slice(-3000))}</pre>` : ''}`
+    if (imgs.length) {
+      const gal = el('div', 'gallery')
+      for (const a of imgs) {
+        const fig = el('figure', '', `<img src="${fileUrl(a.path)}?t=${Date.now()}" alt="${esc(baseName(a.path))}"><figcaption>${esc(baseName(a.path))}</figcaption>`)
+        fig.querySelector('img').onclick = () => openInWorkbench(a.path)
+        gal.appendChild(fig)
+      }
+      out.appendChild(gal)
+    }
+    out.querySelector('#wbSendOut').onclick = () => sendWorkbenchPrompt(`Here is the verified output from running ${doc.rel}:\n\`\`\`\n${(res.stdout || res.stderr || '').slice(-4000)}\n\`\`\`\nPlease interpret these results or suggest next steps.`)
+    await refreshWorkbenchList()
+  } catch (e) {
+    const msg = errText(e)
+    out.innerHTML = `<div class="lm-head"><b style="color:var(--danger)">Run failed</b><button class="btn primary" id="wbSendErr">Debug in chat</button></div><pre style="color:var(--danger)">${esc(msg)}</pre>`
+    out.querySelector('#wbSendErr').onclick = () => sendWorkbenchPrompt(`Running ${doc.rel} failed with this error. Please fix the script directly:\n\`\`\`\n${msg.slice(-3000)}\n\`\`\``)
+  } finally {
+    wbState.running = false
+    renderWorkbench()
+  }
+}
+
+window.hub.onWorkbenchFileChanged(async ({ path: changedPath }) => {
+  if (!wbState.open) return
+  await refreshWorkbenchList()
+  if (wbState.active && wbState.active.path.toLowerCase() === String(changedPath || '').toLowerCase()) {
+    if (!wbState.dirty) {
+      await loadWorkbenchFile(wbState.active.path, { silent: true })
+      toast(`Workbench updated from agent edit: ${wbState.active.name}`)
+    } else {
+      const banner = $('#wbBanner')
+      banner.classList.remove('hidden')
+      banner.innerHTML = '<span>The agent updated this file on disk while you have unsaved edits.</span><div class="row"><button class="btn primary" id="wbReloadAgent">Reload agent version</button><button class="btn" id="wbKeepMine">Keep mine</button></div>'
+      banner.querySelector('#wbReloadAgent').onclick = () => loadWorkbenchFile(wbState.active.path)
+      banner.querySelector('#wbKeepMine').onclick = () => banner.classList.add('hidden')
+    }
+  }
+})
+
 // ---------- Teaching Suite UI (Local-only Syllabus Reviser & Rubric Grader) ----------
 let syllabusFile = null
 function showSyllabusReviser() {
@@ -1886,6 +2215,34 @@ function wire() {
   $('#pauseBtn').onclick = () => { if (state.chat && runningChats.has(state.chat.id)) window.hub.pause(state.chat.id) }
   $('#openMissions').onclick = openMissions
   $('#closeMissions').onclick = () => $('#missionsBack').classList.remove('on')
+  $('#workbenchBtn').onclick = () => toggleWorkbench()
+  $('#wbCloseBtn').onclick = () => toggleWorkbench(false)
+  $('#wbRefreshBtn').onclick = () => refreshWorkbenchList()
+  $('#wbFileSelect').onchange = e => { if (e.target.value) loadWorkbenchFile(e.target.value) }
+  $('#wbOpenExtBtn').onclick = () => { if (wbState.active) window.hub.openFile(wbState.active.path) }
+  $('#wbNewBtn').onclick = async () => {
+    const rel = prompt('New file name inside this workspace (e.g. analysis.py, simulation.R, notes.md, data.csv, draft.docx):', 'analysis.py')
+    if (!rel || !rel.trim()) return
+    try {
+      const doc = await window.hub.workbenchCreate({ ...wbCtx(), relPath: rel.trim() })
+      wbState.active = doc; wbState.dirty = false
+      await refreshWorkbenchList()
+      $('#wbFileSelect').value = doc.path
+      renderWorkbench()
+      toast(`Created ${doc.rel}`)
+    } catch (e) { toast(errText(e), 6000) }
+  }
+  const divider = $('#splitDivider'), wbPane = $('#workbenchPane')
+  divider.addEventListener('mousedown', e => {
+    e.preventDefault(); divider.classList.add('dragging')
+    const onMove = ev => {
+      const total = document.querySelector('.app').getBoundingClientRect()
+      const pct = Math.min(70, Math.max(26, ((total.right - ev.clientX) / total.width) * 100))
+      wbPane.style.width = `${pct}%`
+    }
+    const onUp = () => { divider.classList.remove('dragging'); window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp) }
+    window.addEventListener('mousemove', onMove); window.addEventListener('mouseup', onUp)
+  })
   $('#missionNewBtn').onclick = () => showNewMissionEditor()
   $('#toolSyllabusBtn').onclick = showSyllabusReviser
   $('#toolGraderBtn').onclick = showRubricGrader
@@ -2055,6 +2412,7 @@ function wire() {
     if (e.ctrlKey && k === 'q') { e.preventDefault(); setQuorum(!state.quorumOn) }
     if (e.ctrlKey && e.shiftKey && k === 's') { e.preventDefault(); setSlides(!state.slidesOn); if (state.slidesOn) loadDeckInfo() }
     if (e.ctrlKey && e.key === ',') { e.preventDefault(); openSettings() }
+    if (e.ctrlKey && e.key === '\\') { e.preventDefault(); toggleWorkbench() }
     if (e.key === 'Escape') { closeMenus(); document.querySelectorAll('.modal-back.on, .lightbox.on').forEach(m => m.classList.remove('on')) }
   })
   // Drag and drop files anywhere on the chat.

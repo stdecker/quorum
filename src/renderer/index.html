@@ -36,6 +36,7 @@
           <button class="chip" id="folderChip" title="Folder Claude works in for this chat"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span id="folderName"></span></button>
           <button class="chip" id="permChip" title="What Claude may do in this chat"><svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/></svg><span id="permName"></span></button>
           <span class="chip quiet hidden" id="costChip" title="Estimated Claude cost of this chat"></span>
+          <button class="chip" id="workbenchBtn" title="Toggle Split-Pane Workbench for scripts, CSV/Excel, Word, and slides (Ctrl+\\)"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg><span>Workbench</span></button>
           <button class="icon-btn" id="exportBtn" title="Export this chat"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 21h14"/></svg></button>
           <button class="icon-btn" id="chatSettingsBtn" title="Chat settings"><svg viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg></button>
         </div>
@@ -73,6 +74,23 @@
       </div>
       <div class="drop-overlay" id="dropOverlay"><div>Drop files or images to attach</div></div>
     </main>
+
+    <div class="split-divider hidden" id="splitDivider" title="Drag to resize"></div>
+    <aside class="workbench hidden" id="workbenchPane" aria-label="Code, data, and document workbench">
+      <div class="wb-head">
+        <select id="wbFileSelect" title="Files in the active workspace folder"></select>
+        <button class="icon-btn" id="wbRefreshBtn" title="Refresh workspace files"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></button>
+        <button class="btn" id="wbNewBtn" title="Create a new script, CSV, Markdown, or Word file">+ New</button>
+        <button class="icon-btn" id="wbOpenExtBtn" title="Open in default desktop app"><svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></button>
+        <button class="icon-btn" id="wbCloseBtn" title="Close Workbench"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div class="wb-banner hidden" id="wbBanner"></div>
+      <div class="wb-toolbar hidden" id="wbToolbar"></div>
+      <div class="wb-body" id="wbBody">
+        <div class="wb-empty muted small-print">Select a script (.py, .R, .js), spreadsheet (.csv, .xlsx), Word doc (.docx), slide deck (.pptx), or figure from your workspace above — or click <b>+ New</b> to create one.<br><br>Both you and the chat agent can edit the open file collaboratively.</div>
+      </div>
+      <div class="wb-output hidden" id="wbOutput"></div>
+    </aside>
   </div>
 
   <div class="popover" id="modelMenu" role="menu"></div>

@@ -8,7 +8,7 @@
   "license": "AGPL-3.0-only",
   "scripts": {
     "start": "electron .",
-    "test": "node --test test/runtime.test.js test/mission.test.js test/localtools.test.js test/word.test.js test/template_populate.test.js test/agents.test.js test/privacy_budget.test.js test/skills.test.js test/capabilities.test.js test/conversation_state.test.js test/orchestration.test.js test/scientific.test.js test/provider_contracts.test.js test/runtime_concurrency.test.js test/guided_workflows.test.js test/teaching.test.js",
+    "test": "node --test test/runtime.test.js test/mission.test.js test/localtools.test.js test/word.test.js test/template_populate.test.js test/agents.test.js test/privacy_budget.test.js test/skills.test.js test/capabilities.test.js test/conversation_state.test.js test/orchestration.test.js test/scientific.test.js test/provider_contracts.test.js test/runtime_concurrency.test.js test/guided_workflows.test.js test/teaching.test.js test/workbench.test.js",
     "package": "electron-packager . Quorum --platform=win32 --arch=x64 --out=dist --overwrite --icon=build/icon.ico --ignore=\"^/dist\" --ignore=\"^/build/icon-src\""
   },
   "devDependencies": {

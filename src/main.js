@@ -16,6 +16,7 @@ const { runScientificScript, discoverScientificEnvironment, createProjectVenv, r
 const { TemplateLibrary } = require('./templates')
 const { seedBuiltinWorkflows } = require('./workflows')
 const Teaching = require('./teaching')
+const Workbench = require('./workbench')
 const { completedChatStatus: resolveCompletedChatStatus, recoverInterruptedChat: markInterruptedChat, ConversationTaskRegistry } = require('./conversation_state')
 const backendCooldowns = new Map()
 let backendCooldownsHydrated = false
@@ -460,7 +461,8 @@ async function runSlot(chat, slot, info, upto, signal, { useSession, feedback = 
   const push = () => send('chat:stream', { chatId: chat.id, msgId: slot.id, text: slot.text, activity: slot.activity, outputs: slot.outputs })
   const onText = t => { slot.text = t; const now = Date.now(); if (now - lastPush > 50) { lastPush = now; push() } }
   const onActivity = a => { slot.activity.push(a); push() }
-  const onFile = f => { if (!slot.outputs.includes(f)) slot.outputs.push(f); push() }
+  const onFile = f => { if (!slot.outputs.includes(f)) slot.outputs.push(f); push(); send('workbench:fileChanged', { chatId: chat.id, path: f }) }
+  const activeFileNote = question?.activeFile ? `Active file open in the user's Workbench pane: ${question.activeFile}. When the user refers to "this script", "this file", "this sheet", "this document", or "this deck", inspect and work on that file directly using your tools.` : ''
 
   if (info.kind === 'missing') throw new Error(`The model "${info.id}" isn't available any more. Pick another one.`)
   if (images.length && !info.vision && info.kind !== 'codex') {
@@ -498,20 +500,20 @@ async function runSlot(chat, slot, info, upto, signal, { useSession, feedback = 
       allowWeb ? 'When you use the web, put only search terms in queries, never the user\'s private data or file contents.' : '',
       canRun ? '' : 'You cannot run commands or scripts at this chat\'s permission level; if a step needs one, say so in your answer instead of trying.',
     ].filter(Boolean).join(' ')
-    const system = [eff.instructions, folderNote, ...skillInstructions, skillWorkspaceNote].filter(Boolean).join('\n\n')
+    const system = [eff.instructions, activeFileNote, folderNote, ...skillInstructions, skillWorkspaceNote].filter(Boolean).join('\n\n')
     const turns = historyTurns(chat, upto, { vision: info.vision })
     if (feedback) turns.push({ role: 'assistant', content: feedback.text }, { role: 'user', content: `A check found a problem with that answer: ${feedback.problem} Do it properly now${tools ? ', using your tools (they work on the user\'s files)' : ''}, then give the full answer.` })
     return B.runOllama({ model: info.model, turns, system, ctx: info.ctx, think: info.think, tools, onText, onActivity, signal })
   }
   if (info.kind === 'claude') {
     const r = await B.runClaude({ model: info.model, prompt: claudePrompt(chat, upto, { useSession }), sessionId: useSession ? chat.claudeSessionId : null,
-      cwd: eff.cwd, extraDirs: [...typedDirsFor(chat, upto), ...skillDirs], level: permission, connectors: getSettings().connectors, system: [eff.instructions, ...skillInstructions, skillWorkspaceNote].filter(Boolean).join('\n\n'), onText, onActivity, onFile, signal })
+      cwd: eff.cwd, extraDirs: [...typedDirsFor(chat, upto), ...skillDirs], level: permission, connectors: getSettings().connectors, system: [eff.instructions, activeFileNote, ...skillInstructions, skillWorkspaceNote].filter(Boolean).join('\n\n'), onText, onActivity, onFile, signal })
     if (useSession && r.sessionId) { chat.claudeSessionId = r.sessionId; chat.claudeSyncedCount = upto + 1 }
     return r
   }
   const turns = historyTurns(chat, upto, { vision: false })
   if (selectedSkills.length) turns[turns.length - 1].content = `Use the ${selectedSkills.map(s => s.name).join(', ')} skill workflow.\n\n${turns.at(-1).content}`
-  return B.runCli({ kind: info.kind, turns, system: [eff.instructions, ...skillInstructions, skillWorkspaceNote].filter(Boolean).join('\n\n'), images: info.kind === 'codex' ? images.map(f => f.path) : [],
+  return B.runCli({ kind: info.kind, turns, system: [eff.instructions, activeFileNote, ...skillInstructions, skillWorkspaceNote].filter(Boolean).join('\n\n'), images: info.kind === 'codex' ? images.map(f => f.path) : [],
     ...(usesFolder(info, eff) ? { folder: eff.cwd, extraDirs: [...typedDirsFor(chat, upto), ...skillDirs], level: permission } : {}),
     onText, signal, userData: USER() })
   } finally { for (const stage of skillStages) stage.cleanup() }
@@ -534,7 +536,7 @@ function saveRun(chat) {
 }
 const slot = (modelId, extra = {}) => ({ id: msgId(), role: 'assistant', text: '', modelId, activity: [], outputs: [], at: Date.now(), pending: true, ...extra })
 
-async function sendMessage({ chatId, text, files, modelId, quorum, skill, deck }) {
+async function sendMessage({ chatId, text, files, modelId, quorum, skill, deck, activeFile }) {
   const chat = loadChat(chatId)
   if (!chat) throw new Error('Chat not found')
   if (running.has(chatId)) throw new Error('This chat is still answering')
@@ -553,7 +555,7 @@ async function sendMessage({ chatId, text, files, modelId, quorum, skill, deck }
     if (!check.allowed) throw new Error(check.reason)
   }
   const attached = await readAttachments(files || [])
-  const user = { id: msgId(), role: 'user', text, skill: skill || null, at: Date.now(),
+  const user = { id: msgId(), role: 'user', text, skill: skill || null, activeFile: activeFile || null, at: Date.now(),
     files: attached.map(a => ({ name: a.name, path: a.path, image: !!a.image, chars: a.chars, text: a.image ? undefined : (a.chars <= MAX_FILE_CHARS ? a.text : null) })) }
   if (chat.title === 'New chat') { chat.title = text.replace(/\s+/g, ' ').trim().slice(0, 60) || 'New chat'; chat.titleAuto = !deck }
   chat.status = 'working'
@@ -1685,6 +1687,61 @@ app.whenReady().then(() => {
   handle('dialog:pickDocx', async () => {
     const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Word documents', extensions: ['docx'] }] })
     return r.canceled ? null : r.filePaths[0]
+  })
+  const workbenchRuns = new Map()
+  const workbenchContext = ({ chatId, projectId } = {}) => {
+    const c = chatId ? loadChat(chatId) : null
+    if (c) { const eff = effective(c); return { cwd: eff.cwd, project: eff.project, pythonVenv: eff.pythonVenv } }
+    const p = getProject(projectId)
+    return { cwd: p?.cwd || getSettings().defaultCwd, project: p, pythonVenv: p?.pythonVenv || null }
+  }
+  handle('workbench:list', arg => {
+    const { cwd } = workbenchContext(arg)
+    return { cwd, files: Workbench.listWorkspaceFiles(cwd) }
+  })
+  handle('workbench:read', arg => {
+    const { cwd } = workbenchContext(arg)
+    return Workbench.readWorkbenchFile(cwd, arg.file)
+  })
+  handle('workbench:save', arg => {
+    const { cwd } = workbenchContext(arg)
+    return Workbench.saveWorkbenchFile(cwd, arg.file, arg.content, { expectedSha256: arg.expectedSha256 || null, force: !!arg.force })
+  })
+  handle('workbench:create', arg => {
+    const { cwd } = workbenchContext(arg)
+    return Workbench.createWorkbenchFile(cwd, arg.relPath, arg.initialContent || '')
+  })
+  handle('workbench:editDocx', arg => {
+    const { cwd } = workbenchContext(arg)
+    const { abs } = Workbench.resolveWorkspaceFile(cwd, arg.file, { mustExist: true })
+    const results = {}
+    if (Array.isArray(arg.replacements) && arg.replacements.length) results.replacements = editDocx(abs, arg.replacements)
+    if (Array.isArray(arg.operations) && arg.operations.length) results.structure = editDocxStructure(abs, arg.operations)
+    return { ...results, doc: Workbench.readWorkbenchFile(cwd, abs) }
+  })
+  handle('workbench:runScript', async arg => {
+    const { cwd, pythonVenv } = workbenchContext(arg)
+    const { abs } = Workbench.resolveWorkspaceFile(cwd, arg.file, { mustExist: true })
+    const key = arg.chatId || 'default'
+    if (workbenchRuns.has(key)) throw new Error('A workbench script is already running. Cancel it first.')
+    const ac = new AbortController()
+    workbenchRuns.set(key, ac)
+    try {
+      return await runScientificScript({
+        scriptPath: abs,
+        workspaceRoot: cwd,
+        projectVenv,
+        inputs: Array.isArray(arg.inputs) ? arg.inputs : [],
+        python: getSettings().pythonPath || 'python',
+        signal: ac.signal,
+      })
+    } finally { workbenchRuns.delete(key) }
+  })
+  handle('workbench:cancelScript', ({ chatId } = {}) => {
+    const ac = workbenchRuns.get(chatId || 'default')
+    if (!ac) return false
+    ac.abort()
+    return true
   })
   handle('teaching:scanSyllabus', ({ file }) => Teaching.scanSyllabusDocx(file))
   handle('teaching:applySyllabus', ({ file, replacements, structuralOperations }) => Teaching.applySyllabusRevisions(file, { replacements, structuralOperations }))

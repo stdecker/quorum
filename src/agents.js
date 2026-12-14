@@ -43,7 +43,7 @@ function makeAgent(spec) {
   })
 }
 
-// Streamlined 9-agent personal roster tailored to Clinical Development (wearables), Academic Research, and Physiology Education.
+// Streamlined 10-agent personal roster tailored to Clinical Development (wearables), Academic Research, Software/Tooling, and Physiology Education.
 const AGENTS = Object.freeze([
   makeAgent({
     id: 'orchestrator',
@@ -84,6 +84,20 @@ const AGENTS = Object.freeze([
     ioContract: { inputs: ['dataset', 'hypothesis'], outputs: ['analysis-script', 'statistics-report', 'figure'], validationChecks: ['non-empty', 'verified-computation'] },
     reviewPolicy: { riskLevel: 'high', independentReview: true, humanApprovalRequired: true, approvalReason: 'Statistical analysis plans, wearable validation results, and clinical inference require human sign-off.' },
     defaultBudget: { maxCalls: 8, maxCloudCalls: 2 },
+  }),
+  makeAgent({
+    id: 'software-engineer',
+    name: 'Research software engineer',
+    role: 'Build, debug, refactor, and test Python, JavaScript/Node, R, and CLI tools or desktop utilities.',
+    instructions: 'Write clean, maintainable, well-tested code inside the authorized workspace. Inspect existing files before editing, make targeted edits rather than full rewrites, run tests or syntax checks to verify changes, and never claim a build or test passed without tool output.',
+    capabilities: ['code', 'debugging', 'testing', 'tooling', 'execution'],
+    preferredTier: 'local-strong',
+    allowedTools: ['list_files', 'read_file', 'search_files', 'write_file', 'edit_file', 'run_scientific_script', 'run_command', 'read_skill_resource'],
+    skills: ['lgtm'],
+    permissions: { minimumLevel: 'figures', requiresCommandExecution: true },
+    ioContract: { inputs: ['codebase', 'requirements'], outputs: ['code', 'tests'], validationChecks: ['non-empty'] },
+    reviewPolicy: { riskLevel: 'medium', independentReview: false, humanApprovalRequired: false },
+    defaultBudget: { maxCalls: 10, maxCloudCalls: 2 },
   }),
   makeAgent({
     id: 'regulatory-documentation',

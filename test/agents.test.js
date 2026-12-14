@@ -5,8 +5,11 @@ const os = require('node:os')
 const path = require('node:path')
 const { AGENTS, AGENT_ALIASES, getAgent, listAgents, agentForSkill, buildAgentSystemPrompt, validateAgentOutput, AgentRegistry } = require('../src/agents')
 
-test('built-in agents define streamlined 9-agent provider-independent roster with legacy aliases', () => {
-  assert.equal(AGENTS.length, 9)
+test('built-in agents define streamlined 10-agent provider-independent roster with legacy aliases', () => {
+  assert.equal(AGENTS.length, 10)
+  const swe = getAgent('software-engineer')
+  assert.equal(swe.name, 'Research software engineer')
+  assert.equal(swe.permissions.requiresCommandExecution, true)
   for (const agent of AGENTS) {
     assert.ok(agent.id && agent.name && agent.role)
     assert.ok(['local-small', 'local-strong', 'cloud'].includes(agent.preferredTier))
