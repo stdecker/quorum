@@ -7,7 +7,7 @@ const { execFile } = require('node:child_process')
 const B = require('./backends')
 const { cooldown, classifyBackendError, fallbackTitle, shouldDisableHardwareAcceleration, normalizeWindowBounds } = require('./runtime')
 const { createWord } = require('./word')
-const { editDocx, editDocxStructure } = require('./docx_edit')
+const { editDocx, editDocxStructure, applyDocxRedlines, addDocxComments } = require('./docx_edit')
 const { SkillManager, suggestSkills, stageSkillWorkspace } = require('./skills')
 const { modelCapabilities, scriptRuntimes, installedRuntimes } = require('./capabilities')
 const { agentForSkill, getAgent, AgentRegistry, buildAgentSystemPrompt, validateAgentOutput } = require('./agents')
@@ -17,6 +17,9 @@ const { TemplateLibrary } = require('./templates')
 const { seedBuiltinWorkflows } = require('./workflows')
 const Teaching = require('./teaching')
 const Workbench = require('./workbench')
+const { LocalLibrary } = require('./rag')
+const Citations = require('./citations')
+const Notes = require('./notes')
 const { completedChatStatus: resolveCompletedChatStatus, recoverInterruptedChat: markInterruptedChat, ConversationTaskRegistry } = require('./conversation_state')
 const backendCooldowns = new Map()
 let backendCooldownsHydrated = false
@@ -26,6 +29,8 @@ let templateLibrary
 const templatesStore = () => templateLibrary ||= new TemplateLibrary(path.join(USER(), 'templates-library'))
 let agentRegistry
 const agentsStore = () => agentRegistry ||= new AgentRegistry(USER())
+let localLibrary
+const libraryStore = () => localLibrary ||= new LocalLibrary(path.join(USER(), 'rag'))
 const MissionEngine = require('../missions/mission_engine')
 
 // Test mode (QUORUM_TEST=<folder>): throwaway data folder; QUORUM_SCRIPT=<file.js> drives the window, then quits.
@@ -147,6 +152,8 @@ const DEFAULT_SETTINGS = {
   // Slides (deck-prep). Empty model ids fall back to the first suitable local model.
   deckModel: 'ollama:gemma4-26b-32k', deckReviewModel: 'ollama:gemma4-26b-32k', deckTemplate: '', deckArc: 'conference-talk', deckMinutes: 12,
   deckPrepDir: '', pythonPath: 'python',
+  obsidianVault: Notes.detectDefaultObsidianVault(),
+  obsidianSubfolder: 'Quorum Notes',
   bounds: null,
 }
 const levelOf = id => { const l = getSettings().permissionLevels; return l.find(x => x.id === id) || l[0] || { commands: [] } }
@@ -516,7 +523,7 @@ async function runSlot(chat, slot, info, upto, signal, { useSession, feedback = 
     const canRunScience = permission.full || (permission.commands || []).some(c => ['python', 'python3', 'rscript'].includes(c.toLowerCase()))
     const runScience = usesFolder(info, eff) && canRunScience ? args => runScientificScript({ ...args, workspaceRoot: main, projectVenv: eff.pythonVenv, python: getSettings().pythonPath || 'python', signal, onActivity }) : null
     const allowWeb = webOK(chat)
-    const tools = usesFolder(info, eff) ? T.makeTools({ root: main, extraRoots: [...others, ...skillDirs], level: permission, readDoc: extractText, writeDoc: createWord, editWord: editDocx, editWordStructure: editDocxStructure, runScience, templateLibrary: templatesStore(), allowedTemplateIds: eff.project?.templates || null, onActivity,
+    const tools = usesFolder(info, eff) ? T.makeTools({ root: main, extraRoots: [...others, ...skillDirs], level: permission, readDoc: extractText, writeDoc: createWord, editWord: editDocx, editWordStructure: editDocxStructure, runScience, templateLibrary: templatesStore(), allowedTemplateIds: eff.project?.templates || null, localLibrary: libraryStore(), onActivity,
       skillReaders, onFile, signal, web: allowWeb, readChars: Math.round((info.ctx || 8192) * 0.8) }) : null
     const canRun = tools?.defs.some(d => d.function.name === 'run_command')
     const folderNote = tools && [
@@ -1589,7 +1596,7 @@ app.whenReady().then(() => {
       if (info.kind === 'ollama') {
         const canRunScience = permission.full || (permission.commands || []).some(c => ['python', 'python3', 'rscript'].includes(c.toLowerCase()))
         const runScience = canRunScience ? args => runScientificScript({ ...args, workspaceRoot: missionDir, projectVenv: project?.pythonVenv || null, python: getSettings().pythonPath || 'python', signal: context.signal, onActivity }) : null
-        const tools = info.tools ? T.makeTools({ root: missionDir, extraRoots: stageDirs, level: permission, readDoc: extractText, writeDoc: createWord, editWord: editDocx, editWordStructure: editDocxStructure, runScience, templateLibrary: templatesStore(), allowedTemplateIds: project?.templates || null, skillReaders: readers, onFile, onActivity, signal: context.signal, web: false }) : null
+        const tools = info.tools ? T.makeTools({ root: missionDir, extraRoots: stageDirs, level: permission, readDoc: extractText, writeDoc: createWord, editWord: editDocx, editWordStructure: editDocxStructure, runScience, templateLibrary: templatesStore(), allowedTemplateIds: project?.templates || null, localLibrary: libraryStore(), skillReaders: readers, onFile, onActivity, signal: context.signal, web: false }) : null
         result = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], system, ctx: info.ctx, think: info.think, tools, onText, onActivity, signal: context.signal })
       } else if (info.kind === 'claude') {
         result = await B.runClaude({ model: info.model, prompt, cwd: missionDir, extraDirs: stageDirs, system, level: permission, connectors: [], onText, onActivity, onFile, signal: context.signal })
@@ -1877,6 +1884,34 @@ app.whenReady().then(() => {
     if (Array.isArray(arg.operations) && arg.operations.length) results.structure = editDocxStructure(abs, arg.operations)
     return { ...results, doc: Workbench.readWorkbenchFile(roots, abs) }
   })
+  handle('workbench:redlineDocx', arg => {
+    const { roots } = workbenchContext(arg)
+    const { abs } = Workbench.resolveWorkspaceFile(roots, arg.file, { mustExist: true })
+    const res = applyDocxRedlines(abs, arg.edits, { author: arg.author || getSettings().displayName || 'Quorum' })
+    return { ...res, doc: Workbench.readWorkbenchFile(roots, abs) }
+  })
+  handle('workbench:commentDocx', arg => {
+    const { roots } = workbenchContext(arg)
+    const { abs } = Workbench.resolveWorkspaceFile(roots, arg.file, { mustExist: true })
+    const author = arg.author || getSettings().displayName || 'Quorum'
+    const res = addDocxComments(abs, arg.comments, { author, initials: author.slice(0, 2).toUpperCase() })
+    return { ...res, doc: Workbench.readWorkbenchFile(roots, abs) }
+  })
+  handle('workbench:diff', arg => {
+    const { roots } = workbenchContext(arg)
+    return Workbench.getFileDiff(roots, arg.file, arg.backupPath || null)
+  })
+  handle('workbench:revert', arg => {
+    const { roots } = workbenchContext(arg)
+    return Workbench.revertFileToBackup(roots, arg.file, arg.backupPath || null)
+  })
+  handle('workbench:saveXlsx', arg => {
+    const { roots } = workbenchContext(arg)
+    return Workbench.saveXlsxEdits(roots, arg.file, arg.sheetIndex || 0, arg.cellUpdates || [])
+  })
+  handle('workbench:tableStats', arg => {
+    return Workbench.summarizeTable(arg.headers || [], arg.rows || [])
+  })
   handle('workbench:runScript', async arg => {
     const { roots, pythonVenv } = workbenchContext(arg)
     const { abs, root } = Workbench.resolveWorkspaceFile(roots, arg.file, { mustExist: true })
@@ -1901,29 +1936,158 @@ app.whenReady().then(() => {
     ac.abort()
     return true
   })
+  handle('rag:list', () => libraryStore().listCollections())
+  handle('rag:add', async ({ name, folder } = {}) => {
+    let dir = folder
+    if (!dir) {
+      const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] })
+      if (r.canceled || !r.filePaths[0]) return null
+      dir = r.filePaths[0]
+    }
+    return libraryStore().addCollection({ name, folder: dir })
+  })
+  handle('rag:remove', id => libraryStore().removeCollection(id))
+  handle('rag:index', async ({ id } = {}) => libraryStore().indexCollection(id, {
+    extractPdf: file => run(findPdftotext(), ['-layout', file, '-']),
+    onProgress: p => send('rag:progress', p),
+  }))
+  handle('rag:search', async ({ query, collectionIds, topK } = {}) => libraryStore().search(query, { collectionIds, topK }))
+  handle('citations:verify', async ({ text, chatId, projectId } = {}) => {
+    const c = chatId ? loadChat(chatId) : null
+    const eff = c ? effective(c) : null
+    const proj = eff?.project || getProject(projectId)
+    const privacy = effectivePrivacyPolicy(proj, getSettings())
+    return Citations.verifyCitationsInText(text, { privacyPolicy: privacy })
+  })
+  handle('citations:pubmed', async ({ query, maxResults, chatId, projectId } = {}) => {
+    const c = chatId ? loadChat(chatId) : null
+    const proj = c ? effective(c).project : getProject(projectId)
+    return Citations.searchPubMed(query, { maxResults, privacyPolicy: effectivePrivacyPolicy(proj, getSettings()) })
+  })
+  handle('citations:trials', async ({ query, maxResults, chatId, projectId } = {}) => {
+    const c = chatId ? loadChat(chatId) : null
+    const proj = c ? effective(c).project : getProject(projectId)
+    return Citations.searchClinicalTrials(query, { maxResults, privacyPolicy: effectivePrivacyPolicy(proj, getSettings()) })
+  })
   handle('teaching:scanSyllabus', ({ file }) => Teaching.scanSyllabusDocx(file))
   handle('teaching:applySyllabus', ({ file, replacements, structuralOperations }) => Teaching.applySyllabusRevisions(file, { replacements, structuralOperations }))
-  handle('teaching:gradeFolder', async ({ folder, rubricText, assignmentName, modelId }) => {
+  handle('teaching:gradeFolder', async ({ folder, rubricText, assignmentName, modelId, canvasCsvFile = null }) => {
     await models()
     const chosenId = modelId || autoRouterId()
     const info = modelInfo(chosenId)
     Teaching.assertLocalGradingModel(info)
     const rubric = Teaching.parseRubric(rubricText)
-    const submissions = Teaching.discoverSubmissions(folder)
+    let submissions = Teaching.discoverSubmissions(folder)
     if (!submissions.length) throw new Error('No supported student submission files (.txt, .md, .docx, .pdf) were found in that folder')
+    let canvasGradebook = null
+    if (canvasCsvFile && fs.existsSync(canvasCsvFile)) {
+      canvasGradebook = Teaching.parseCanvasGradebook(fs.readFileSync(canvasCsvFile, 'utf8'))
+      submissions = Teaching.matchSubmissionsToCanvas(canvasGradebook, submissions)
+    }
     const results = []
     for (let idx = 0; idx < submissions.length; idx++) {
       const sub = submissions[idx]
-      send('teaching:progress', { current: idx + 1, total: submissions.length, studentId: sub.studentId })
+      send('teaching:progress', { current: idx + 1, total: submissions.length, studentId: sub.canvasStudent?.student || sub.studentId })
       const text = await extractText(sub.path)
       const prompt = Teaching.buildGradingPrompt({ assignmentName, rubric, submissionText: text, studentId: sub.studentId })
       const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], ctx: Math.max(info.ctx || 0, 16384), think: false, format: Teaching.GRADING_SCHEMA, onText: () => {} })
       let parsed = {}
       try { parsed = JSON.parse(String(r.text || '').trim().replace(/^```(?:json)?|```$/g, '')) } catch {}
-      results.push(Teaching.validateGradingRecord(rubric, parsed, sub))
+      const rec = Teaching.validateGradingRecord(rubric, parsed, sub)
+      results.push({ ...rec, filePath: sub.path, canvasStudent: sub.canvasStudent || null, matchedCanvas: !!sub.matched })
     }
     const packet = Teaching.exportGradingPacket(folder, { assignmentName, modelId: info.id, rubric, results })
-    return { ...packet, results, rubric }
+    return { ...packet, results, rubric, canvasMatchedCount: results.filter(r => r.matchedCanvas).length }
+  })
+  handle('teaching:pickCanvasCsv', async () => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Canvas Gradebook CSV', extensions: ['csv'] }] })
+    if (r.canceled || !r.filePaths[0]) return null
+    const file = r.filePaths[0]
+    const parsed = Teaching.parseCanvasGradebook(fs.readFileSync(file, 'utf8'))
+    return { file, headers: parsed.headers, assignmentColumns: parsed.assignmentColumns, studentCount: parsed.students.length }
+  })
+  handle('teaching:exportCanvasCsv', ({ canvasCsvFile, outputDir, assignmentColumn, approvedScores }) => {
+    const gb = Teaching.parseCanvasGradebook(fs.readFileSync(canvasCsvFile, 'utf8'))
+    return Teaching.exportCanvasGradebookCsv(outputDir || path.dirname(canvasCsvFile), { gradebook: gb, assignmentColumn, approvedScores })
+  })
+  handle('teaching:annotateDocx', ({ file, record }) => Teaching.annotateStudentDocxFeedback(file, record, { author: getSettings().displayName || 'Instructor' }))
+  handle('teaching:generateExam', async ({ title, topic, objectives, mcqCount = 6, shortCount = 2, vignetteCount = 2, collectionIds = null, outputDir, modelId }) => {
+    await models()
+    const chosenId = modelId || autoRouterId()
+    const info = modelInfo(chosenId)
+    if (!info || info.kind !== 'ollama') throw new Error('Select a local Ollama model for exam generation')
+    let sourceExcerpts = ''
+    if (topic) {
+      const searchRes = await libraryStore().search(`${title || ''} ${topic} ${objectives || ''}`, { collectionIds, topK: 6 })
+      if (searchRes.results?.length) sourceExcerpts = searchRes.results.map(r => `[${r.fileName} (${r.locator})]\n${r.text}`).join('\n\n')
+    }
+    const prompt = Teaching.buildExamPrompt({ title, topic, objectives, mcqCount, shortCount, vignetteCount, sourceExcerpts })
+    const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], ctx: Math.max(info.ctx || 0, 16384), think: false, format: Teaching.EXAM_SCHEMA, onText: () => {} })
+    let parsed = {}
+    try { parsed = JSON.parse(String(r.text || '').trim().replace(/^```(?:json)?|```$/g, '')) } catch {}
+    const bank = Teaching.validateQuestionBank(parsed, title || topic)
+    if (!bank.questions.length) throw new Error('Model returned no valid exam questions; try refining the topic or objectives.')
+    const dir = outputDir || getSettings().defaultCwd
+    const qtiPath = path.join(dir, `${String(bank.title).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'exam'}-canvas-qti-${Date.now()}.zip`)
+    const qti = Teaching.exportQtiZip(qtiPath, bank)
+    const docx = await Teaching.exportExamDocxPair(dir, bank)
+    return { bank, qti, docx, groundedChunks: sourceExcerpts ? 6 : 0 }
+  })
+  handle('teaching:pickSlides', async () => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Lecture Slides (PPTX or PDF)', extensions: ['pptx', 'pdf'] }] })
+    return r.canceled ? null : r.filePaths[0]
+  })
+  handle('teaching:studyGuide', async ({ file, objectives = '', outputDir, modelId }) => {
+    await models()
+    const chosenId = modelId || autoRouterId()
+    const info = modelInfo(chosenId)
+    if (!info || info.kind !== 'ollama') throw new Error('Select a local Ollama model for study guide generation')
+    const mat = await Teaching.extractSlideMaterial(file, { extractPdf: f => run(findPdftotext(), ['-layout', f, '-']) })
+    const prompt = Teaching.buildStudyGuidePrompt({ title: mat.title, slideText: mat.text, objectives })
+    const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], ctx: Math.max(info.ctx || 0, 16384), think: false, onText: () => {} })
+    const exported = await Teaching.exportStudyGuideDocx(outputDir || path.dirname(file), { title: mat.title, markdown: r.text })
+    return { ...exported, slideCount: mat.slideCount, title: mat.title, markdown: r.text }
+  })
+  handle('notes:detectWhisper', ({ projectId } = {}) => {
+    const p = getProject(projectId)
+    return Notes.detectLocalWhisper({ python: getSettings().pythonPath || 'python', projectVenv: p?.pythonVenv || null, workspaceRoot: p?.cwd || getSettings().defaultCwd })
+  })
+  handle('notes:transcribeAudio', async ({ base64, mimeType, title, model = 'base', projectId } = {}) => {
+    const p = getProject(projectId)
+    const saved = Notes.saveRecordedAudio(path.join(USER(), 'recordings'), { base64, mimeType, title })
+    const result = await Notes.transcribeAudioLocal(saved.path, { python: getSettings().pythonPath || 'python', projectVenv: p?.pythonVenv || null, workspaceRoot: p?.cwd || getSettings().defaultCwd, model })
+    return { ...result, audioPath: saved.path }
+  })
+  handle('notes:summarizeAndSave', async ({ title, transcript, mode = 'meeting', tags = [], links = [], project = '', saveToObsidian = true, subfolder = null, modelId = null } = {}) => {
+    await models()
+    const chosenId = modelId || autoRouterId()
+    const info = modelInfo(chosenId)
+    let summary = String(transcript || '').trim()
+    if (info && info.kind === 'ollama' && summary) {
+      const prompt = Notes.buildNoteSummaryPrompt({ title, transcript: summary, mode })
+      const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], ctx: Math.max(info.ctx || 0, 16384), think: false, onText: () => {} })
+      if (r.text?.trim()) summary = `${r.text.trim()}\n\n<details><summary>Raw Transcript</summary>\n\n${String(transcript || '').trim()}\n\n</details>`
+    }
+    let obsidian = null
+    if (saveToObsidian) {
+      const s = getSettings()
+      const vault = s.obsidianVault || Notes.detectDefaultObsidianVault()
+      obsidian = Notes.saveObsidianNote(vault, {
+        subfolder: subfolder || s.obsidianSubfolder || 'Quorum Notes',
+        title: title || 'Recorded Note',
+        body: summary,
+        tags: ['voice-note', mode, ...(tags || [])],
+        project,
+        source: 'quorum-recorder',
+        links,
+      })
+    }
+    return { summary, obsidian }
+  })
+  handle('obsidian:saveNote', ({ title, body, tags = [], links = [], project = '', source = 'quorum', subfolder = null } = {}) => {
+    const s = getSettings()
+    const vault = s.obsidianVault || Notes.detectDefaultObsidianVault()
+    return Notes.saveObsidianNote(vault, { subfolder: subfolder || s.obsidianSubfolder || 'Quorum Notes', title, body, tags, project, source, links })
   })
   handle('deck:info', () => { const s = getSettings(); return { ...S.status(s), templates: S.listTemplates(), arcs: S.listArcs(s) } })
   handle('deck:addTemplate', async ({ file, name }) => S.addTemplate(getSettings(), file, name))

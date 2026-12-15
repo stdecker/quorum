@@ -2,8 +2,118 @@ const fs = require('node:fs')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { randomUUID } = require('node:crypto')
-const { unzipSync } = require('fflate')
+const { unzipSync, zipSync } = require('fflate')
 const { editDocx, extractDocxPlaceholders, verifyDocxPlaceholders, PLACEHOLDER_RE } = require('./docx_edit')
+
+const decodeXml = text => String(text || '').replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (_, e) => {
+  if (e[0] === '#') return String.fromCodePoint(e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1)))
+  return ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[e.toLowerCase()]
+})
+const encodeXml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
+
+// Replace text across split XML text runs inside a container (supports DrawingML <a:t> for PPTX and SpreadsheetML <t> for XLSX).
+function replaceSplitTagRuns(containerXml, tagName, find, replacement) {
+  const re = new RegExp(`(<${tagName}\\b[^>]*>)([\\s\\S]*?)(<\\/${tagName}>)`, 'g')
+  const nodes = [...containerXml.matchAll(re)].map(m => ({ open: m[1], value: decodeXml(m[2]), close: m[3], start: m.index, end: m.index + m[0].length }))
+  const text = nodes.map(n => n.value).join('')
+  const at = text.indexOf(find)
+  if (at < 0) return { xml: containerXml, count: 0 }
+  const end = at + find.length
+  let offset = 0, first = -1, last = -1, firstOff = 0, lastOff = 0
+  for (let i = 0; i < nodes.length; i++) {
+    const next = offset + nodes[i].value.length
+    if (first < 0 && at < next) { first = i; firstOff = at - offset }
+    if (end <= next) { last = i; lastOff = end - offset; break }
+    offset = next
+  }
+  if (first < 0 || last < 0) return { xml: containerXml, count: 0 }
+  if (first === last) nodes[first].value = nodes[first].value.slice(0, firstOff) + replacement + nodes[first].value.slice(lastOff)
+  else {
+    nodes[first].value = nodes[first].value.slice(0, firstOff) + replacement
+    for (let i = first + 1; i < last; i++) nodes[i].value = ''
+    nodes[last].value = nodes[last].value.slice(lastOff)
+  }
+  let output = '', cursor = 0
+  for (const n of nodes) {
+    output += containerXml.slice(cursor, n.start)
+    let open = n.open
+    if (tagName === 't' && /^\s|\s$/.test(n.value) && !/\bxml:space=/.test(open)) open = open.replace(/>$/, ' xml:space="preserve">')
+    output += open + encodeXml(n.value) + n.close
+    cursor = n.end
+  }
+  return { xml: output + containerXml.slice(cursor), count: 1 }
+}
+
+function extractOoxmlPlaceholders(file, ext) {
+  const files = unzipSync(fs.readFileSync(file))
+  const found = new Map()
+  const record = (text, part) => {
+    for (const m of text.matchAll(PLACEHOLDER_RE)) {
+      const token = m[0], key = m[1]
+      const prev = found.get(token) || { token, key, count: 0, parts: [] }
+      prev.count++
+      if (!prev.parts.includes(part)) prev.parts.push(part)
+      found.set(token, prev)
+    }
+  }
+  if (ext === '.pptx') {
+    const targets = Object.keys(files).filter(n => /^ppt\/(slides\/slide\d+|notesSlides\/notesSlide\d+)\.xml$/i.test(n))
+    for (const name of targets) {
+      const xml = Buffer.from(files[name]).toString('utf8')
+      for (const p of xml.matchAll(/<a:p\b[^>]*>[\s\S]*?<\/a:p>/g)) {
+        const text = [...p[0].matchAll(/<a:t\b[^>]*>([\s\S]*?)<\/a:t>/g)].map(m => decodeXml(m[1])).join('')
+        record(text, name)
+      }
+    }
+  } else if (ext === '.xlsx') {
+    const targets = Object.keys(files).filter(n => /^xl\/(sharedStrings|worksheets\/sheet\d+)\.xml$/i.test(n))
+    for (const name of targets) {
+      const xml = Buffer.from(files[name]).toString('utf8')
+      const blockRe = name.endsWith('sharedStrings.xml') ? /<si\b[^>]*>[\s\S]*?<\/si>/g : /<is\b[^>]*>[\s\S]*?<\/is>/g
+      for (const b of xml.matchAll(blockRe)) {
+        const text = [...b[0].matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map(m => decodeXml(m[1])).join('')
+        record(text, name)
+      }
+    }
+  }
+  const items = [...found.values()]
+  return { items, tokens: items.map(x => x.token), keys: [...new Set(items.map(x => x.key))] }
+}
+
+function populateOoxmlPackage(dest, ext, replacements) {
+  const files = unzipSync(fs.readFileSync(dest))
+  const counts = Object.fromEntries(replacements.map(r => [r.find, 0]))
+  const targets = ext === '.pptx'
+    ? Object.keys(files).filter(n => /^ppt\/(slides\/slide\d+|notesSlides\/notesSlide\d+)\.xml$/i.test(n))
+    : Object.keys(files).filter(n => /^xl\/(sharedStrings|worksheets\/sheet\d+)\.xml$/i.test(n))
+  for (const name of targets) {
+    let xml = Buffer.from(files[name]).toString('utf8')
+    const blockRe = ext === '.pptx'
+      ? /<a:p\b[^>]*>[\s\S]*?<\/a:p>/g
+      : (name.endsWith('sharedStrings.xml') ? /<si\b[^>]*>[\s\S]*?<\/si>/g : /<is\b[^>]*>[\s\S]*?<\/is>/g)
+    const tag = ext === '.pptx' ? 'a:t' : 't'
+    xml = xml.replace(blockRe, block => {
+      for (const item of replacements) {
+        let guard = 50
+        while (guard-- > 0) {
+          const r = replaceSplitTagRuns(block, tag, item.find, item.replace)
+          if (!r.count) break
+          block = r.xml
+          counts[item.find] = (counts[item.find] || 0) + 1
+        }
+      }
+      return block
+    })
+    files[name] = Buffer.from(xml, 'utf8')
+  }
+  const missing = Object.entries(counts).filter(([, n]) => !n).map(([k]) => k)
+  if (missing.length) throw new Error(`Replacement text not found in ${ext.toUpperCase()}: ${missing.join(', ')}`)
+  const out = zipSync(files, { level: 6 })
+  const tmp = `${dest}.${randomUUID()}.tmp`
+  fs.writeFileSync(tmp, out, { flag: 'wx' })
+  try { fs.renameSync(tmp, dest) } finally { try { fs.unlinkSync(tmp) } catch {} }
+  return counts
+}
 
 const SUPPORTED = new Set(['.docx', '.xlsx', '.pptx', '.md', '.markdown', '.txt', '.csv', '.json'])
 const TEXT_TEMPLATES = new Set(['.md', '.markdown', '.txt', '.csv', '.json'])
@@ -24,6 +134,7 @@ function extractTextPlaceholders(text) {
 function extractPlaceholdersFromFile(file) {
   const ext = path.extname(file).toLowerCase()
   if (ext === '.docx') return extractDocxPlaceholders(file)
+  if (ext === '.xlsx' || ext === '.pptx') return extractOoxmlPlaceholders(file, ext)
   if (TEXT_TEMPLATES.has(ext)) return extractTextPlaceholders(fs.readFileSync(file, 'utf8'))
   return { items: [], tokens: [], keys: [] }
 }
@@ -187,8 +298,8 @@ class TemplateLibrary {
     const selected = this.get(id, version)
     if (!selected) throw new Error('Template not found')
     const ext = selected.format.toLowerCase()
-    if (ext !== '.docx' && !TEXT_TEMPLATES.has(ext)) {
-      throw new Error(`Template population is not supported for ${ext.toUpperCase()} yet; supported formats are DOCX and text/Markdown/CSV/JSON`)
+    if (!['.docx', '.xlsx', '.pptx'].includes(ext) && !TEXT_TEMPLATES.has(ext)) {
+      throw new Error(`Template population is not supported for ${ext.toUpperCase()}; supported formats are DOCX, XLSX, PPTX, and text/Markdown/CSV/JSON`)
     }
     const discovered = extractPlaceholdersFromFile(selected.path)
     const lookupValue = (key, token) => {
@@ -238,6 +349,15 @@ class TemplateLibrary {
         remainingPlaceholders = verify.remaining
         if (!allowPartial && !verify.clean) {
           throw new Error(`Populated DOCX still contains unresolved placeholder(s): ${verify.remaining.join(', ')}`)
+        }
+      } else if (ext === '.xlsx' || ext === '.pptx') {
+        if (replacements.length) {
+          replacedCounts = populateOoxmlPackage(dest, ext, replacements)
+        }
+        const verify = extractOoxmlPlaceholders(dest, ext)
+        remainingPlaceholders = verify.tokens
+        if (!allowPartial && verify.tokens.length) {
+          throw new Error(`Populated ${ext.toUpperCase()} still contains unresolved placeholder(s): ${verify.tokens.join(', ')}`)
         }
       } else {
         let content = fs.readFileSync(dest, 'utf8')

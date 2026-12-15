@@ -2,9 +2,10 @@ const fs = require('node:fs')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { randomUUID } = require('node:crypto')
-const { unzipSync } = require('fflate')
-const { extractDocxPlaceholders } = require('./docx_edit')
+const { unzipSync, zipSync } = require('fflate')
+const { extractDocxPlaceholders, readDocxAnnotations } = require('./docx_edit')
 const { createWord } = require('./word')
+const encodeXml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', '.cache', '.quorum-backups', '.quorum'])
 const CODE_EXT = /\.(py|r|js|mjs|cjs|ts|tsx|jsx|json|ya?ml|toml|ini|cfg|md|markdown|txt|sql|sh|ps1|bat|html?|css|xml|tex|bib|rmd|qmd|log)$/i
@@ -259,8 +260,8 @@ function parsePptxSlides(buf, filePath) {
   const slideKeys = Object.keys(files)
     .filter(k => /^ppt\/slides\/slide(\d+)\.xml$/i.test(k))
     .sort((a, b) => Number(a.match(/(\d+)\.xml$/)[1]) - Number(b.match(/(\d+)\.xml$/)[1]))
-  const dir = path.dirname(filePath)
-  const thumbDir = [path.join(dir, 'slides'), path.join(dir, 'thumbs'), dir].find(d => fs.existsSync(d))
+  const dir = filePath ? path.dirname(filePath) : null
+  const thumbDir = dir ? [path.join(dir, 'slides'), path.join(dir, 'thumbs'), dir].find(d => fs.existsSync(d)) : null
   let pngs = []
   if (thumbDir) {
     try {
@@ -307,18 +308,19 @@ function readWorkbenchFile(roots, filePath) {
     if (st.size > MAX_OFFICE_BYTES) throw new Error('Office file exceeds 50 MB preview limit')
     const buf = fs.readFileSync(abs)
     const base = { kind, path: abs, rel, name: path.basename(abs), ext, bytes: st.size, mtimeMs: st.mtimeMs, sha256: hashBytes(buf) }
-    if (kind === 'xlsx') return { ...base, ...parseXlsx(buf) }
     if (kind === 'docx') {
       const blocks = parseDocxBlocks(buf)
       const ph = extractDocxPlaceholders(abs)
-      return { ...base, blocks, placeholders: ph.keys, placeholderTokens: ph.tokens }
+      const annotations = readDocxAnnotations(abs)
+      return { ...base, blocks, placeholders: ph.keys, placeholderTokens: ph.tokens, annotations, backupsCount: findBackupsForAbs(abs).length }
     }
-    return { ...base, slides: parsePptxSlides(buf, abs) }
+    if (kind === 'xlsx') return { ...base, ...parseXlsx(buf), backupsCount: findBackupsForAbs(abs).length }
+    return { ...base, slides: parsePptxSlides(buf, abs), backupsCount: findBackupsForAbs(abs).length }
   }
   if (st.size > MAX_TEXT_BYTES) throw new Error('Text/script file exceeds 2 MB editor limit')
   const buf = fs.readFileSync(abs)
   const content = buf.toString('utf8')
-  const base = { kind: kind === 'csv' ? 'csv' : 'code', path: abs, rel, name: path.basename(abs), ext, content, bytes: st.size, mtimeMs: st.mtimeMs, sha256: hashBytes(buf) }
+  const base = { kind: kind === 'csv' ? 'csv' : 'code', path: abs, rel, name: path.basename(abs), ext, content, bytes: st.size, mtimeMs: st.mtimeMs, sha256: hashBytes(buf), backupsCount: findBackupsForAbs(abs).length }
   if (kind === 'csv') {
     const delim = ext === '.tsv' ? '\t' : ','
     const parsed = parseDelimited(content, delim)
@@ -374,6 +376,240 @@ async function createWorkbenchFile(root, relPath, initialContent = '') {
   return readWorkbenchFile(root, abs)
 }
 
+function indexToColRef(index) {
+  let n = index + 1, col = ''
+  while (n > 0) {
+    const rem = (n - 1) % 26
+    col = String.fromCharCode(65 + rem) + col
+    n = Math.floor((n - 1) / 26)
+  }
+  return col
+}
+
+function findBackupsForAbs(abs) {
+  const name = path.basename(abs)
+  const dirs = [path.join(path.dirname(abs), '.quorum-backups'), path.dirname(abs)]
+  const out = []
+  for (const d of dirs) {
+    if (!fs.existsSync(d)) continue
+    try {
+      for (const entry of fs.readdirSync(d)) {
+        if (!entry.startsWith(`${name}.`) || !entry.endsWith('.bak')) continue
+        const full = path.join(d, entry)
+        const st = fs.statSync(full)
+        if (!st.isFile()) continue
+        out.push({ path: full, name: entry, bytes: st.size, mtimeMs: st.mtimeMs })
+      }
+    } catch {}
+  }
+  return out.sort((a, b) => b.mtimeMs - a.mtimeMs)
+}
+
+function computeLineDiff(beforeText, afterText) {
+  const a = String(beforeText || '').replace(/\r\n/g, '\n').split('\n')
+  const b = String(afterText || '').replace(/\r\n/g, '\n').split('\n')
+  // Cap LCS matrix size for huge files by falling back to line-index comparison above 800 lines.
+  if (a.length * b.length > 640_000) {
+    const ops = []
+    const len = Math.max(a.length, b.length)
+    for (let i = 0; i < len; i++) {
+      if (a[i] === b[i]) ops.push({ type: 'same', line: a[i] })
+      else {
+        if (i < a.length) ops.push({ type: 'del', line: a[i] })
+        if (i < b.length) ops.push({ type: 'add', line: b[i] })
+      }
+    }
+    return ops
+  }
+  const m = a.length, n = b.length
+  const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1))
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1])
+    }
+  }
+  const ops = []
+  let i = 0, j = 0
+  while (i < m && j < n) {
+    if (a[i] === b[j]) { ops.push({ type: 'same', line: a[i] }); i++; j++ }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push({ type: 'del', line: a[i] }); i++ }
+    else { ops.push({ type: 'add', line: b[j] }); j++ }
+  }
+  while (i < m) ops.push({ type: 'del', line: a[i++] })
+  while (j < n) ops.push({ type: 'add', line: b[j++] })
+  return ops
+}
+
+function listFileBackups(roots, filePath) {
+  const { abs } = resolveWorkspaceFile(roots, filePath, { mustExist: true })
+  return findBackupsForAbs(abs)
+}
+
+function getFileDiff(roots, filePath, backupPath = null) {
+  const { abs, rel } = resolveWorkspaceFile(roots, filePath, { mustExist: true })
+  const backups = findBackupsForAbs(abs)
+  if (!backups.length) return { path: abs, rel, hasBackup: false, backups: [], diff: [], added: 0, removed: 0 }
+  const chosen = backupPath ? backups.find(b => b.path === backupPath) : backups[0]
+  if (!chosen) throw new Error('Requested backup was not found for this file')
+  const ext = path.extname(abs).toLowerCase()
+  let beforeText = '', afterText = ''
+  if (ext === '.docx') {
+    const fmt = blocks => blocks.map(b => b.type === 'table' ? b.rows.map(r => r.join(' | ')).join('\n') : b.text).join('\n')
+    beforeText = fmt(parseDocxBlocks(fs.readFileSync(chosen.path)))
+    afterText = fmt(parseDocxBlocks(fs.readFileSync(abs)))
+  } else {
+    beforeText = fs.readFileSync(chosen.path, 'utf8')
+    afterText = fs.readFileSync(abs, 'utf8')
+  }
+  const diff = computeLineDiff(beforeText, afterText)
+  return {
+    path: abs,
+    rel,
+    hasBackup: true,
+    backup: chosen,
+    backups,
+    diff,
+    added: diff.filter(d => d.type === 'add').length,
+    removed: diff.filter(d => d.type === 'del').length,
+  }
+}
+
+function revertFileToBackup(roots, filePath, backupPath = null) {
+  const { abs } = resolveWorkspaceFile(roots, filePath, { mustExist: true })
+  const backups = findBackupsForAbs(abs)
+  const chosen = backupPath ? backups.find(b => b.path === backupPath) : backups[0]
+  if (!chosen) throw new Error('No backup available to revert to')
+  const backupDir = path.join(path.dirname(abs), '.quorum-backups')
+  fs.mkdirSync(backupDir, { recursive: true })
+  const preRevert = path.join(backupDir, `${path.basename(abs)}.${Date.now()}.${randomUUID()}.bak`)
+  fs.copyFileSync(abs, preRevert, fs.constants.COPYFILE_EXCL)
+  const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.${randomUUID()}.tmp`)
+  fs.copyFileSync(chosen.path, tmp, fs.constants.COPYFILE_EXCL)
+  try { fs.renameSync(tmp, abs) } finally { try { fs.unlinkSync(tmp) } catch {} }
+  return { reverted: true, restoredFrom: chosen.path, preRevertBackup: preRevert, doc: readWorkbenchFile(roots, abs) }
+}
+
+// Safely edit cell values in an .xlsx worksheet using inlineStr / numeric <v>, preserving styles and sharedStrings.
+function saveXlsxEdits(roots, filePath, sheetIndex, cellUpdates) {
+  const { abs } = resolveWorkspaceFile(roots, filePath, { mustExist: true })
+  if (path.extname(abs).toLowerCase() !== '.xlsx') throw new Error('Only .xlsx files are supported')
+  if (!Array.isArray(cellUpdates) || !cellUpdates.length) throw new Error('No cell edits provided')
+  const original = fs.readFileSync(abs)
+  const files = unzipSync(original)
+  if (!files['[Content_Types].xml'] || !files['xl/workbook.xml']) throw new Error('Invalid Excel .xlsx package')
+
+  const rels = new Map()
+  if (files['xl/_rels/workbook.xml.rels']) {
+    const relXml = Buffer.from(files['xl/_rels/workbook.xml.rels']).toString('utf8')
+    for (const m of relXml.matchAll(/<Relationship\b[^>]*>/g)) {
+      const id = m[0].match(/\bId="([^"]+)"/)?.[1]
+      const target = m[0].match(/\bTarget="([^"]+)"/)?.[1]
+      if (id && target) rels.set(id, target.replace(/^\/+/, '').startsWith('xl/') ? target.replace(/^\/+/, '') : `xl/${target.replace(/^\.?\//, '')}`)
+    }
+  }
+  const wbXml = Buffer.from(files['xl/workbook.xml']).toString('utf8')
+  const sheetTargets = []
+  for (const m of wbXml.matchAll(/<sheet\b[^>]*>/g)) {
+    const rid = m[0].match(/\br:id="([^"]+)"/)?.[1]
+    const target = (rid && rels.get(rid)) || `xl/worksheets/sheet${sheetTargets.length + 1}.xml`
+    if (files[target]) sheetTargets.push(target)
+  }
+  const target = sheetTargets[Number(sheetIndex) || 0]
+  if (!target) throw new Error(`Worksheet index ${sheetIndex} not found`)
+
+  let xml = Buffer.from(files[target]).toString('utf8')
+  const makeCellXml = (ref, val, styleAttr = '') => {
+    const raw = String(val ?? '')
+    if (raw === '') return `<c r="${ref}"${styleAttr}/>`
+    if (/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw.trim())) {
+      return `<c r="${ref}"${styleAttr}><v>${raw.trim()}</v></c>`
+    }
+    return `<c r="${ref}"${styleAttr} t="inlineStr"><is><t xml:space="preserve">${encodeXml(raw)}</t></is></c>`
+  }
+
+  for (const u of cellUpdates) {
+    const rowNum = Number(u.row) + 1
+    const colNum = Number(u.col)
+    if (!Number.isInteger(rowNum) || rowNum < 1 || !Number.isInteger(colNum) || colNum < 0) continue
+    const ref = `${indexToColRef(colNum)}${rowNum}`
+    const cellRe = new RegExp(`<c\\b([^>]*\\br="${ref}"[^>]*)>(?:[\\s\\S]*?)<\\/c>|<c\\b([^>]*\\br="${ref}"[^>]*)\\/>`)
+    if (cellRe.test(xml)) {
+      xml = xml.replace(cellRe, (_m, a1, a2) => {
+        const attrs = a1 || a2 || ''
+        const sMatch = attrs.match(/\bs="(\d+)"/)
+        return makeCellXml(ref, u.value, sMatch ? ` s="${sMatch[1]}"` : '')
+      })
+    } else {
+      const rowRe = new RegExp(`(<row\\b[^>]*\\br="${rowNum}"[^>]*>)([\\s\\S]*?)(<\\/row>)`)
+      if (rowRe.test(xml)) {
+        xml = xml.replace(rowRe, (_m, open, inner, close) => `${open}${inner}${makeCellXml(ref, u.value)}${close}`)
+      } else {
+        xml = xml.replace(/<\/sheetData>/, `<row r="${rowNum}">${makeCellXml(ref, u.value)}</row></sheetData>`)
+      }
+    }
+  }
+  files[target] = Buffer.from(xml, 'utf8')
+  const output = zipSync(files, { level: 6 })
+  const check = unzipSync(output)
+  if (!check[target]) throw new Error('Updated XLSX failed package validation')
+
+  const backupDir = path.join(path.dirname(abs), '.quorum-backups')
+  fs.mkdirSync(backupDir, { recursive: true })
+  const backup = path.join(backupDir, `${path.basename(abs)}.${Date.now()}.${randomUUID()}.bak`)
+  fs.copyFileSync(abs, backup, fs.constants.COPYFILE_EXCL)
+  const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.${randomUUID()}.tmp`)
+  fs.writeFileSync(tmp, output, { flag: 'wx' })
+  try { fs.renameSync(tmp, abs) } finally { try { fs.unlinkSync(tmp) } catch {} }
+  return { saved: true, backup, updatedCells: cellUpdates.length, doc: readWorkbenchFile(roots, abs) }
+}
+
+function summarizeTable(headers, rows) {
+  const cols = (headers || []).map((h, idx) => ({ name: String(h || `Col ${idx + 1}`), idx }))
+  const quantile = (sorted, p) => {
+    if (!sorted.length) return null
+    const pos = (sorted.length - 1) * p
+    const lo = Math.floor(pos), hi = Math.ceil(pos)
+    return lo === hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo)
+  }
+  const summary = cols.map(({ name, idx }) => {
+    const rawVals = (rows || []).map(r => (r?.[idx] ?? '').toString().trim())
+    const nonEmpty = rawVals.filter(v => v !== '' && !/^(na|nan|null|n\/a)$/i.test(v))
+    const missing = rawVals.length - nonEmpty.length
+    const nums = nonEmpty.map(Number).filter(n => Number.isFinite(n))
+    if (nonEmpty.length > 0 && nums.length / nonEmpty.length >= 0.8) {
+      const sorted = [...nums].sort((a, b) => a - b)
+      const n = sorted.length
+      const mean = sorted.reduce((a, b) => a + b, 0) / n
+      const variance = n > 1 ? sorted.reduce((acc, x) => acc + (x - mean) ** 2, 0) / (n - 1) : 0
+      const sd = Math.sqrt(variance)
+      const q1 = quantile(sorted, 0.25)
+      const median = quantile(sorted, 0.5)
+      const q3 = quantile(sorted, 0.75)
+      return {
+        name,
+        colIndex: idx,
+        type: 'numeric',
+        n,
+        missing,
+        mean: Number(mean.toFixed(4)),
+        sd: Number(sd.toFixed(4)),
+        median: Number(median.toFixed(4)),
+        q1: Number(q1.toFixed(4)),
+        q3: Number(q3.toFixed(4)),
+        iqr: Number((q3 - q1).toFixed(4)),
+        min: sorted[0],
+        max: sorted[n - 1],
+        values: sorted.slice(0, 500),
+      }
+    }
+    const counts = new Map()
+    for (const v of nonEmpty) counts.set(v, (counts.get(v) || 0) + 1)
+    const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([value, count]) => ({ value, count }))
+    return { name, colIndex: idx, type: 'categorical', n: nonEmpty.length, missing, unique: counts.size, top }
+  })
+  return { rowCount: (rows || []).length, columns: summary }
+}
+
 module.exports = {
   resolveWorkspaceFile,
   listWorkspaceFiles,
@@ -386,4 +622,10 @@ module.exports = {
   parseDocxBlocks,
   parsePptxSlides,
   classifyKind,
+  computeLineDiff,
+  listFileBackups,
+  getFileDiff,
+  revertFileToBackup,
+  saveXlsxEdits,
+  summarizeTable,
 }

@@ -37,6 +37,7 @@
           <button class="chip" id="permChip" title="What Claude may do in this chat"><svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/></svg><span id="permName"></span></button>
           <span class="chip quiet hidden" id="costChip" title="Estimated Claude cost of this chat"></span>
           <button class="chip" id="workbenchBtn" title="Toggle Split-Pane Workbench for scripts, CSV/Excel, Word, and slides (Ctrl+\\)"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg><span>Workbench</span></button>
+          <button class="chip" id="noteRecorderBtn" title="Record local audio notes, transcribe on-device, and save to Obsidian"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></svg><span>Note</span></button>
           <button class="icon-btn" id="exportBtn" title="Export this chat"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 21h14"/></svg></button>
           <button class="icon-btn" id="chatSettingsBtn" title="Chat settings"><svg viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg></button>
         </div>
@@ -171,6 +172,7 @@
         <button data-tab="personal">Personalize</button>
         <button data-tab="models">Local models</button>
         <button data-tab="skills">Skills</button>
+        <button data-tab="library">Library &amp; Obsidian</button>
         <button data-tab="agents">Agents</button>
         <button data-tab="permissions">Permissions</button>
         <button data-tab="connectors">Connectors</button>
@@ -328,6 +330,27 @@
           <div id="usageBox"></div>
           <p class="muted small-print">Estimated from what Claude Code reports for each answer. Local models are free; Gemini and ChatGPT use your own accounts and aren't counted here.</p>
         </section>
+        <section data-pane="library">
+          <h3>Local Semantic Library (embeddinggemma · 100% on-device)</h3>
+          <p class="muted small-print">Index textbooks, lecture slides, SOPs, protocols, or notes on this computer using local Ollama embeddings + keyword search. Nothing leaves your PC—safe for local-only projects.</p>
+          <div class="row add-row">
+            <button class="btn primary" id="ragAddBtn">+ Add folder to library</button>
+            <button class="btn" id="ragAddObsidianBtn">Index Obsidian vault</button>
+            <span class="muted small-print" id="ragProgressText"></span>
+          </div>
+          <div id="ragCollectionList"></div>
+          <div class="field" style="margin-top:12px"><span>Test library search</span>
+            <div class="row"><input id="ragSearchInput" placeholder="Search indexed textbooks, protocols, slides, or notes..."><button class="btn" id="ragSearchBtn">Search</button></div>
+          </div>
+          <div id="ragSearchResults"></div>
+          <hr class="sep">
+          <h3>Obsidian Vault Integration</h3>
+          <p class="muted small-print">Save recorded audio notes, chat answers, and citation audits directly as Obsidian-flavored Markdown (YAML frontmatter, callouts, [[wikilinks]]).</p>
+          <label class="field"><span>Obsidian vault folder</span>
+            <div class="row"><input id="setObsidianVault" readonly placeholder="Choose your Obsidian vault folder..."><button class="btn" id="pickObsidianVault">Choose...</button></div></label>
+          <label class="field"><span>Default subfolder inside vault</span>
+            <input id="setObsidianSubfolder" placeholder="Quorum Notes"></label>
+        </section>
       </div>
       <button class="icon-btn modal-close" id="closeSettings" title="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     </div>
@@ -342,7 +365,9 @@
         <div class="group-label">Teaching tools (local)</div>
         <div class="mission-nav-list">
           <button id="toolSyllabusBtn"><span>Syllabus reviser (.docx)</span><span class="mission-badge">local</span></button>
-          <button id="toolGraderBtn"><span>Rubric grader (batch)</span><span class="mission-badge">local</span></button>
+          <button id="toolGraderBtn"><span>Rubric &amp; Canvas grader</span><span class="mission-badge">local</span></button>
+          <button id="toolExamBtn"><span>Exam &amp; QTI bank</span><span class="mission-badge">local</span></button>
+          <button id="toolStudyGuideBtn"><span>Slide → Study guide</span><span class="mission-badge">local</span></button>
         </div>
         <div class="group-label">Guided workflows</div>
         <div id="missionDefList" class="mission-nav-list"></div>
@@ -374,6 +399,52 @@
         <div class="row"><input id="wbNewFolder" readonly><button class="btn" type="button" id="wbNewPickFolder">Choose...</button></div></label>
       <p class="wb-new-error hidden" id="wbNewError"></p>
       <div class="modal-actions"><button class="btn" type="button" id="wbNewCancel">Cancel</button><button class="btn primary" type="button" id="wbNewCreate">Create</button></div>
+    </div>
+  </div>
+
+  <!-- citation audit modal -->
+  <div class="modal-back" id="citeBack">
+    <div class="modal" style="width:min(760px,92vw);max-height:84vh;overflow:auto" role="dialog" aria-labelledby="citeTitle">
+      <h2 id="citeTitle">Citation Verification Audit</h2>
+      <p class="muted small-print" id="citeSummary"></p>
+      <div id="citeBody"></div>
+      <div class="modal-actions">
+        <button class="btn" type="button" id="citeCopyBib">Copy BibTeX</button>
+        <button class="btn" type="button" id="citeCopyRis">Copy RIS</button>
+        <button class="btn" type="button" id="citeSaveObsidian">Save audit to Obsidian</button>
+        <span class="spacer"></span>
+        <button class="btn primary" type="button" id="citeClose">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- local audio note recorder + obsidian modal -->
+  <div class="modal-back" id="noteRecBack">
+    <div class="modal" style="width:min(680px,92vw);max-height:86vh;overflow:auto" role="dialog" aria-labelledby="noteRecTitle">
+      <h2 id="noteRecTitle">Local Note Recorder → Obsidian</h2>
+      <p class="muted small-print">Audio is recorded and transcribed locally on your PC, then summarized by Ollama and saved directly to your Obsidian vault.</p>
+      <div class="row" style="margin-bottom:10px">
+        <button class="btn primary" type="button" id="recStartBtn">Start recording</button>
+        <button class="btn hidden" type="button" id="recPauseBtn">Pause</button>
+        <button class="btn danger hidden" type="button" id="recStopBtn">Stop &amp; transcribe</button>
+        <span class="rec-status muted small-print" id="recStatus">Ready</span>
+      </div>
+      <p class="muted small-print" id="recWhisperHint"></p>
+      <div class="grid2">
+        <label class="field"><span>Note title</span><input id="recNoteTitle" placeholder="e.g. Wearable Protocol Steering Call"></label>
+        <label class="field"><span>Note style</span><select id="recNoteMode"><option value="meeting">General meeting / voice note</option><option value="clinical">Clinical development / regulatory</option><option value="teaching">Teaching / physiology lecture</option></select></label>
+      </div>
+      <div class="grid2">
+        <label class="field"><span>Tags (comma-separated)</span><input id="recNoteTags" placeholder="clinical, protocol"></label>
+        <label class="field"><span>Wikilinks (comma-separated)</span><input id="recNoteLinks" placeholder="IRB Checklist, Biol 2420"></label>
+      </div>
+      <label class="field"><span>Transcript (auto-filled after recording, or paste notes directly)</span>
+        <textarea id="recTranscript" rows="7" placeholder="Record audio above or paste a transcript / rough notes here..."></textarea></label>
+      <div id="recResult"></div>
+      <div class="modal-actions">
+        <button class="btn" type="button" id="recCancel">Close</button>
+        <button class="btn primary" type="button" id="recSaveBtn">Summarize locally &amp; save to Obsidian</button>
+      </div>
     </div>
   </div>
 

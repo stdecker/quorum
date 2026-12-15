@@ -197,4 +197,209 @@ function verifyDocxPlaceholders(file) {
   return { clean: items.length === 0, remaining: tokens, remainingKeys: keys, items }
 }
 
-module.exports = { editDocx, editDocxStructure, replaceParagraph, extractDocxPlaceholders, verifyDocxPlaceholders, PLACEHOLDER_RE }
+function nextXmlId(xmls) {
+  let max = 0
+  for (const x of xmls) {
+    for (const m of String(x || '').matchAll(/\bw:id="(\d+)"/g)) {
+      const n = Number(m[1])
+      if (Number.isFinite(n) && n > max) max = n
+    }
+  }
+  return max + 1
+}
+
+function atomicSwapDocx(abs, original, output) {
+  const verified = unzipSync(output)
+  if (!verified['word/document.xml'] || !verified['[Content_Types].xml']) throw new Error('Updated DOCX failed package validation')
+  const backupDir = path.join(path.dirname(abs), '.quorum-backups')
+  fs.mkdirSync(backupDir, { recursive: true })
+  const backup = path.join(backupDir, `${path.basename(abs)}.${Date.now()}.${randomUUID()}.bak`)
+  const temp = path.join(path.dirname(abs), `.${path.basename(abs)}.${randomUUID()}.tmp`)
+  const swap = path.join(path.dirname(abs), `.${path.basename(abs)}.${randomUUID()}.swap`)
+  let swapped = false
+  try {
+    fs.writeFileSync(temp, output, { flag: 'wx' })
+    fs.copyFileSync(abs, backup, fs.constants.COPYFILE_EXCL)
+    if (fs.statSync(backup).size !== original.length) throw new Error('Backup verification failed; document was not changed')
+    fs.renameSync(abs, swap); swapped = true
+    fs.renameSync(temp, abs)
+    const finalFiles = unzipSync(fs.readFileSync(abs))
+    if (!finalFiles['word/document.xml']) throw new Error('Final DOCX verification failed')
+    fs.unlinkSync(swap); swapped = false
+    return { path: abs, backup, bytes: fs.statSync(abs).size, verified: true }
+  } catch (error) {
+    if (swapped && fs.existsSync(swap)) {
+      try { if (fs.existsSync(abs)) fs.unlinkSync(abs); fs.renameSync(swap, abs); swapped = false } catch {}
+    }
+    throw error
+  } finally {
+    try { fs.unlinkSync(temp) } catch {}
+    try { fs.unlinkSync(swap) } catch {}
+  }
+}
+
+// Native OOXML Track Changes (<w:del> + <w:ins>) preserving surrounding runs and formatting.
+function redlineParagraph(paragraph, find, replacement, { author, date, nextId }) {
+  const runs = [...paragraph.matchAll(/<w:r\b[^>]*>[\s\S]*?<\/w:r>/g)].map(m => {
+    const raw = m[0]
+    const rPr = (raw.match(/<w:rPr>[\s\S]*?<\/w:rPr>/) || [''])[0]
+    const text = [...raw.matchAll(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g)].map(t => decodeXml(t[1])).join('')
+    return { raw, rPr, text, start: m.index, end: m.index + raw.length }
+  })
+  const full = runs.map(r => r.text).join('')
+  const at = full.indexOf(find)
+  if (at < 0) return { xml: paragraph, changed: false }
+  const end = at + find.length
+  let offset = 0, first = -1, last = -1, firstOff = 0, lastOff = 0
+  for (let i = 0; i < runs.length; i++) {
+    const next = offset + runs[i].text.length
+    if (first < 0 && at < next) { first = i; firstOff = at - offset }
+    if (end <= next) { last = i; lastOff = end - offset; break }
+    offset = next
+  }
+  if (first < 0 || last < 0) return { xml: paragraph, changed: false }
+  const rPr = runs[first].rPr
+  const prefix = runs[first].text.slice(0, firstOff)
+  const suffix = runs[last].text.slice(lastOff)
+  const safeAuthor = encodeXml(author)
+  const safeDate = encodeXml(date)
+  const parts = []
+  if (prefix) parts.push(`<w:r>${rPr}<w:t xml:space="preserve">${encodeXml(prefix)}</w:t></w:r>`)
+  parts.push(`<w:del w:id="${nextId()}" w:author="${safeAuthor}" w:date="${safeDate}"><w:r>${rPr}<w:delText xml:space="preserve">${encodeXml(find)}</w:delText></w:r></w:del>`)
+  if (replacement) parts.push(`<w:ins w:id="${nextId()}" w:author="${safeAuthor}" w:date="${safeDate}"><w:r>${rPr}<w:t xml:space="preserve">${encodeXml(replacement)}</w:t></w:r></w:ins>`)
+  if (suffix) parts.push(`<w:r>${rPr}<w:t xml:space="preserve">${encodeXml(suffix)}</w:t></w:r>`)
+  const xml = paragraph.slice(0, runs[first].start) + parts.join('') + paragraph.slice(runs[last].end)
+  return { xml, changed: true }
+}
+
+function applyDocxRedlines(file, edits, { author = 'Quorum', date = new Date().toISOString().replace(/\.\d+Z$/, 'Z') } = {}) {
+  const abs = path.resolve(file)
+  if (path.extname(abs).toLowerCase() !== '.docx') throw new Error('Only .docx documents are supported')
+  const stat = fs.lstatSync(abs)
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('DOCX must be a regular file, not a symbolic link')
+  if (!Array.isArray(edits) || !edits.length || edits.some(e => typeof e?.find !== 'string' || !e.find || typeof e?.replace !== 'string')) {
+    throw new Error('Provide redline edits with nonempty find text and string replace text')
+  }
+  const original = fs.readFileSync(abs), files = unzipSync(original)
+  if (!files['[Content_Types].xml'] || !files['word/document.xml']) throw new Error('The file is not a valid Word DOCX package')
+  let docXml = Buffer.from(files['word/document.xml']).toString('utf8')
+  const commentsXml = files['word/comments.xml'] ? Buffer.from(files['word/comments.xml']).toString('utf8') : ''
+  let idCounter = nextXmlId([docXml, commentsXml])
+  const nextId = () => idCounter++
+  const applied = []
+  for (const edit of edits) {
+    let matched = false
+    docXml = docXml.replace(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g, para => {
+      if (matched) return para
+      const r = redlineParagraph(para, edit.find, edit.replace, { author, date, nextId })
+      if (!r.changed) return para
+      matched = true
+      return r.xml
+    })
+    if (!matched) throw new Error(`Redline target text not found: ${edit.find}`)
+    applied.push({ find: edit.find, replace: edit.replace })
+  }
+  files['word/document.xml'] = Buffer.from(docXml, 'utf8')
+  const output = zipSync(files, { level: 6 })
+  const saved = atomicSwapDocx(abs, original, output)
+  return { ...saved, author, date, redlines: applied.length }
+}
+
+// Native OOXML Word margin comments (word/comments.xml + document.xml.rels + [Content_Types].xml).
+function addDocxComments(file, comments, { author = 'Quorum', initials = 'QR', date = new Date().toISOString().replace(/\.\d+Z$/, 'Z') } = {}) {
+  const abs = path.resolve(file)
+  if (path.extname(abs).toLowerCase() !== '.docx') throw new Error('Only .docx documents are supported')
+  const stat = fs.lstatSync(abs)
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('DOCX must be a regular file, not a symbolic link')
+  if (!Array.isArray(comments) || !comments.length || comments.some(c => typeof c?.anchor !== 'string' || !c.anchor.trim() || typeof c?.text !== 'string' || !c.text.trim())) {
+    throw new Error('Provide comments with nonempty anchor text and comment text')
+  }
+  const original = fs.readFileSync(abs), files = unzipSync(original)
+  if (!files['[Content_Types].xml'] || !files['word/document.xml']) throw new Error('The file is not a valid Word DOCX package')
+
+  let docXml = Buffer.from(files['word/document.xml']).toString('utf8')
+  let commentsXml = files['word/comments.xml']
+    ? Buffer.from(files['word/comments.xml']).toString('utf8')
+    : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:comments>'
+  let idCounter = nextXmlId([docXml, commentsXml])
+  const safeAuthor = encodeXml(author)
+  const safeInitials = encodeXml(initials)
+  const safeDate = encodeXml(date)
+  const added = []
+
+  for (const c of comments) {
+    const cid = idCounter++
+    let matched = false
+    docXml = docXml.replace(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g, para => {
+      if (matched) return para
+      const text = [...para.matchAll(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g)].map(m => decodeXml(m[1])).join('')
+      if (!text.includes(c.anchor)) return para
+      matched = true
+      const pPrEnd = para.indexOf('</w:pPr>')
+      const insertAt = pPrEnd >= 0 ? pPrEnd + '</w:pPr>'.length : para.indexOf('>') + 1
+      const closeAt = para.lastIndexOf('</w:p>')
+      return `${para.slice(0, insertAt)}<w:commentRangeStart w:id="${cid}"/>${para.slice(insertAt, closeAt)}<w:commentRangeEnd w:id="${cid}"/><w:r><w:commentReference w:id="${cid}"/></w:r></w:p>`
+    })
+    if (!matched) throw new Error(`Comment anchor text not found: ${c.anchor}`)
+    const entry = `<w:comment w:id="${cid}" w:author="${safeAuthor}" w:date="${safeDate}" w:initials="${safeInitials}"><w:p><w:r><w:t xml:space="preserve">${encodeXml(c.text.trim())}</w:t></w:r></w:p></w:comment>`
+    commentsXml = commentsXml.replace(/<\/w:comments>\s*$/, `${entry}</w:comments>`)
+    added.push({ id: cid, anchor: c.anchor, text: c.text.trim() })
+  }
+
+  files['word/document.xml'] = Buffer.from(docXml, 'utf8')
+  files['word/comments.xml'] = Buffer.from(commentsXml, 'utf8')
+
+  let ctXml = Buffer.from(files['[Content_Types].xml']).toString('utf8')
+  if (!ctXml.includes('/word/comments.xml')) {
+    ctXml = ctXml.replace(/<\/Types>\s*$/, '<Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/></Types>')
+    files['[Content_Types].xml'] = Buffer.from(ctXml, 'utf8')
+  }
+
+  let relsXml = files['word/_rels/document.xml.rels']
+    ? Buffer.from(files['word/_rels/document.xml.rels']).toString('utf8')
+    : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>'
+  if (!relsXml.includes('relationships/comments')) {
+    const relId = `rIdQuorumComments${Date.now().toString(36)}`
+    relsXml = relsXml.replace(/<\/Relationships>\s*$/, `<Relationship Id="${relId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/></Relationships>`)
+    files['word/_rels/document.xml.rels'] = Buffer.from(relsXml, 'utf8')
+  }
+
+  const output = zipSync(files, { level: 6 })
+  const saved = atomicSwapDocx(abs, original, output)
+  return { ...saved, author, date, comments: added }
+}
+
+function readDocxAnnotations(file) {
+  const files = unzipSync(fs.readFileSync(path.resolve(file)))
+  const docXml = files['word/document.xml'] ? Buffer.from(files['word/document.xml']).toString('utf8') : ''
+  const commentsXml = files['word/comments.xml'] ? Buffer.from(files['word/comments.xml']).toString('utf8') : ''
+  const insertions = [...docXml.matchAll(/<w:ins\b([^>]*)>([\s\S]*?)<\/w:ins>/g)].map(m => ({
+    author: (m[1].match(/w:author="([^"]*)"/) || [])[1] || '',
+    date: (m[1].match(/w:date="([^"]*)"/) || [])[1] || '',
+    text: [...m[2].matchAll(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g)].map(t => decodeXml(t[1])).join(''),
+  }))
+  const deletions = [...docXml.matchAll(/<w:del\b([^>]*)>([\s\S]*?)<\/w:del>/g)].map(m => ({
+    author: (m[1].match(/w:author="([^"]*)"/) || [])[1] || '',
+    date: (m[1].match(/w:date="([^"]*)"/) || [])[1] || '',
+    text: [...m[2].matchAll(/<w:delText\b[^>]*>([\s\S]*?)<\/w:delText>/g)].map(t => decodeXml(t[1])).join(''),
+  }))
+  const comments = [...commentsXml.matchAll(/<w:comment\b([^>]*)>([\s\S]*?)<\/w:comment>/g)].map(m => ({
+    id: (m[1].match(/w:id="([^"]*)"/) || [])[1] || '',
+    author: (m[1].match(/w:author="([^"]*)"/) || [])[1] || '',
+    date: (m[1].match(/w:date="([^"]*)"/) || [])[1] || '',
+    text: [...m[2].matchAll(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g)].map(t => decodeXml(t[1])).join(''),
+  }))
+  return { insertions, deletions, comments }
+}
+
+module.exports = {
+  editDocx,
+  editDocxStructure,
+  replaceParagraph,
+  extractDocxPlaceholders,
+  verifyDocxPlaceholders,
+  applyDocxRedlines,
+  addDocxComments,
+  readDocxAnnotations,
+  PLACEHOLDER_RE,
+}

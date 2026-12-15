@@ -489,6 +489,8 @@ function renderMsg(m, isLast) {
       a.add(ICON.swap, 'Ask another model', e => openModelMenu(e.currentTarget, id => resend(m, id)), 'Send the same question to a different model')
       a.add(ICON.compare, 'Ask the quorum', () => resend(m, null, true), 'Send the same question to your quorum models')
     }
+    if (!m.failed) a.add(ICON.check, 'Verify citations', () => verifyMessageCitations(m.text, state.chat?.title || 'Citation Audit'), 'Check DOIs, PMIDs, and NCT trial IDs against PubMed, Crossref, and ClinicalTrials.gov')
+    if (!m.failed) a.add(ICON.file, 'Obsidian', () => saveAnswerToObsidian(m.text, state.chat?.title || 'Quorum Note'), 'Save this answer as an Obsidian Markdown note')
     if (!m.failed) a.add(ICON.save, 'Save', e => saveMenu(e.currentTarget, m.id), 'Save this answer as Word or Markdown')
     n.appendChild(a)
   }
@@ -998,6 +1000,7 @@ function showTab(name) {
   if (name === 'slides') renderSlidesSettings()
   if (name === 'auto') renderAutoSettings()
   if (name === 'skills') renderSkillManager()
+  if (name === 'library') renderLibrarySettings()
   if (name === 'agents') renderAgentManager()
 }
 async function openSettings(tab = 'general') {
@@ -1362,7 +1365,7 @@ async function showMissionRun(runId) {
 }
 
 // ---------- Split-Pane Collaborative Workbench ----------
-const wbState = { open: false, folder: null, cwd: '', chatCwd: '', files: [], attached: [], active: null, dirty: false, running: false, csvRaw: false, xlsxSheet: 0, pdfTextMode: false, pdfTextCache: null }
+const wbState = { open: false, folder: null, cwd: '', chatCwd: '', files: [], attached: [], active: null, dirty: false, running: false, csvRaw: false, xlsxSheet: 0, xlsxEdits: new Map(), pdfTextMode: false, pdfTextCache: null, diffMode: false, statsMode: false, docxMode: 'replace' }
 const wbCtx = () => ({ chatId: state.chat?.id || null, projectId: state.chat?.projectId || state.newProjectId || null, folder: wbState.folder || null })
 
 async function toggleWorkbench(force = null) {
@@ -1445,13 +1448,99 @@ async function loadWorkbenchFile(filePath, { silent = false } = {}) {
     wbState.active = doc
     wbState.dirty = false
     wbState.xlsxSheet = 0
+    wbState.xlsxEdits = new Map()
     wbState.pdfTextMode = false
     wbState.pdfTextCache = null
+    wbState.diffMode = false
+    wbState.statsMode = false
     $('#wbBanner').classList.add('hidden')
     await refreshWorkbenchList(true)
     renderWorkbench()
     if (!silent) $('#wbOutput').classList.add('hidden')
   } catch (e) { toast(errText(e), 6000) }
+}
+
+function buildHistogramSvg(col) {
+  const vals = col.values || []
+  if (vals.length < 2 || col.min === col.max) return ''
+  const bins = Math.min(12, Math.max(4, Math.round(Math.sqrt(vals.length))))
+  const counts = new Array(bins).fill(0)
+  const span = (col.max - col.min) || 1
+  for (const v of vals) {
+    const idx = Math.min(bins - 1, Math.floor(((v - col.min) / span) * bins))
+    counts[idx]++
+  }
+  const maxC = Math.max(...counts, 1)
+  const W = 440, H = 140, padL = 34, padB = 24, padT = 14, padR = 12
+  const plotW = W - padL - padR, plotH = H - padT - padB
+  const bw = plotW / bins
+  const bars = counts.map((c, i) => {
+    const bh = (c / maxC) * plotH
+    const x = padL + i * bw + 1
+    const y = padT + (plotH - bh)
+    return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${Math.max(2, bw - 2).toFixed(1)}" height="${bh.toFixed(1)}" fill="var(--accent)" opacity="0.82"><title>${c}</title></rect>`
+  }).join('')
+  return `<svg class="wb-plot-svg" viewBox="0 0 ${W} ${H}">
+    ${bars}
+    <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="var(--line)"/>
+    <text x="${padL}" y="${H - 6}" fill="var(--muted)" font-size="10">${col.min}</text>
+    <text x="${W - padR}" y="${H - 6}" fill="var(--muted)" font-size="10" text-anchor="end">${col.max}</text>
+    <text x="${padL + plotW / 2}" y="${H - 6}" fill="var(--text)" font-size="10.5" text-anchor="middle">${esc(col.name)} (n=${col.n}, mean=${col.mean}, SD=${col.sd})</text>
+  </svg>`
+}
+
+async function renderTableStatsPanel(container, headers, rows) {
+  const box = el('div', 'wb-stats-box', '<span class="muted small-print">Computing summary statistics...</span>')
+  container.appendChild(box)
+  try {
+    const st = await window.hub.workbenchTableStats({ headers, rows })
+    const numCols = (st.columns || []).filter(c => c.type === 'numeric')
+    box.innerHTML = `<div class="lm-head"><b>Deterministic Summary (${st.rowCount} preview rows)</b></div>
+      <table class="usage"><thead><tr><th>Column</th><th>Type</th><th>n (missing)</th><th>Mean ± SD / Unique</th><th>Median (IQR) [Min–Max]</th></tr></thead>
+      <tbody>${(st.columns || []).map(c => c.type === 'numeric'
+        ? `<tr><td>${esc(c.name)}</td><td>numeric</td><td>${c.n} (${c.missing})</td><td>${c.mean} ± ${c.sd}</td><td>${c.median} (${c.iqr}) [${c.min}–${c.max}]</td></tr>`
+        : `<tr><td>${esc(c.name)}</td><td>text</td><td>${c.n} (${c.missing})</td><td>${c.unique} unique</td><td>${esc((c.top || []).slice(0, 3).map(t => `${t.value} (${t.count})`).join(', '))}</td></tr>`).join('')}</tbody></table>`
+    if (numCols.length) {
+      const plotWrap = el('div', '')
+      const sel = document.createElement('select')
+      sel.style.marginBottom = '6px'
+      sel.innerHTML = numCols.map((c, i) => `<option value="${i}">${esc(c.name)}</option>`).join('')
+      const svgHolder = el('div', '', buildHistogramSvg(numCols[0]))
+      sel.onchange = () => { svgHolder.innerHTML = buildHistogramSvg(numCols[Number(sel.value)] || numCols[0]) }
+      plotWrap.append(sel, svgHolder)
+      box.appendChild(plotWrap)
+    }
+  } catch (e) { box.innerHTML = `<span class="error">${esc(errText(e))}</span>` }
+}
+
+async function renderWorkbenchDiffPanel(body, doc) {
+  body.innerHTML = '<div class="wb-empty muted small-print">Loading diff against latest backup...</div>'
+  try {
+    const d = await window.hub.workbenchDiff({ ...wbCtx(), file: doc.path })
+    body.innerHTML = ''
+    if (!d.hasBackup) {
+      body.appendChild(el('div', 'wb-empty muted small-print', 'No backup snapshots exist yet for this file. Save an edit or let an agent modify it to inspect diffs.'))
+      return
+    }
+    const bar = el('div', 'wb-docx-edit')
+    bar.innerHTML = `<div class="row"><span class="small-print"><b>Diff vs backup</b> (+${d.added} / -${d.removed} lines)</span><span class="spacer"></span><button class="btn primary" id="wbDiffAccept">Accept current</button><button class="btn danger" id="wbDiffRevert">Revert to backup</button></div>`
+    bar.querySelector('#wbDiffAccept').onclick = () => { wbState.diffMode = false; renderWorkbench(); toast('Kept current version') }
+    bar.querySelector('#wbDiffRevert').onclick = async () => {
+      try {
+        const res = await window.hub.workbenchRevert({ ...wbCtx(), file: doc.path, backupPath: d.backup.path })
+        wbState.active = res.doc; wbState.dirty = false; wbState.diffMode = false
+        renderWorkbench()
+        toast('Reverted file to backup (pre-revert snapshot saved)')
+      } catch (e) { toast(errText(e), 6000) }
+    }
+    const pre = el('div', 'wb-diff')
+    pre.innerHTML = (d.diff || []).map(op => {
+      const cls = op.type === 'add' ? 'diff-add' : op.type === 'del' ? 'diff-del' : 'diff-same'
+      const prefix = op.type === 'add' ? '+ ' : op.type === 'del' ? '- ' : '  '
+      return `<span class="${cls}">${esc(prefix + (op.line ?? ''))}</span>`
+    }).join('')
+    body.append(bar, pre)
+  } catch (e) { body.innerHTML = `<div class="wb-empty error">${esc(errText(e))}</div>` }
 }
 
 function sendWorkbenchPrompt(promptText) {
@@ -1482,9 +1571,15 @@ function renderWorkbench() {
       runBtn.onclick = () => (wbState.running ? window.hub.workbenchCancelScript(wbCtx()) : runActiveWorkbenchScript())
       tb.append(runBtn)
     }
+    if (doc.backupsCount > 0 || wbState.diffMode) {
+      const diffBtn = el('button', 'btn' + (wbState.diffMode ? ' primary' : ''), wbState.diffMode ? 'Editor' : `Diff (${doc.backupsCount || 1})`)
+      diffBtn.onclick = () => { wbState.diffMode = !wbState.diffMode; renderWorkbench() }
+      tb.append(diffBtn)
+    }
     const askBtn = el('button', 'btn', 'Ask chat')
     askBtn.onclick = () => sendWorkbenchPrompt(`Review ${doc.rel} and suggest improvements or fix any issues: `)
     tb.append(askBtn, dirtyBadge, el('span', 'spacer'), metaBadge)
+    if (wbState.diffMode) { void renderWorkbenchDiffPanel(body, doc); return }
 
     const ta = el('textarea', 'wb-editor')
     ta.id = 'wbCodeEditor'
@@ -1510,10 +1605,20 @@ function renderWorkbench() {
   if (doc.kind === 'csv') {
     const saveBtn = el('button', 'btn primary', 'Save CSV')
     const toggleBtn = el('button', 'btn', wbState.csvRaw ? 'Table view' : 'Raw CSV')
-    toggleBtn.onclick = () => { wbState.csvRaw = !wbState.csvRaw; renderWorkbench() }
+    toggleBtn.onclick = () => { wbState.csvRaw = !wbState.csvRaw; wbState.diffMode = false; renderWorkbench() }
+    const statsBtn = el('button', 'btn' + (wbState.statsMode ? ' primary' : ''), 'Stats & Plot')
+    statsBtn.onclick = () => { wbState.statsMode = !wbState.statsMode; renderWorkbench() }
     const askBtn = el('button', 'btn', 'Analyze in chat')
     askBtn.onclick = () => sendWorkbenchPrompt(`Inspect ${doc.rel} (${doc.totalRows} rows; columns: ${(doc.headers || []).join(', ')}) and write a Python analysis script for: `)
-    tb.append(saveBtn, toggleBtn, askBtn, dirtyBadge, el('span', 'spacer'), el('span', 'muted small-print', `${doc.totalRows} rows × ${(doc.headers || []).length} cols${doc.truncated ? ' (preview capped)' : ''}`))
+    tb.append(saveBtn, toggleBtn, statsBtn)
+    if (doc.backupsCount > 0 || wbState.diffMode) {
+      const diffBtn = el('button', 'btn' + (wbState.diffMode ? ' primary' : ''), wbState.diffMode ? 'Table' : `Diff (${doc.backupsCount || 1})`)
+      diffBtn.onclick = () => { wbState.diffMode = !wbState.diffMode; renderWorkbench() }
+      tb.append(diffBtn)
+    }
+    tb.append(askBtn, dirtyBadge, el('span', 'spacer'), el('span', 'muted small-print', `${doc.totalRows} rows × ${(doc.headers || []).length} cols${doc.truncated ? ' (preview capped)' : ''}`))
+    if (wbState.diffMode) { void renderWorkbenchDiffPanel(body, doc); return }
+    if (wbState.statsMode) void renderTableStatsPanel(body, doc.headers || [], doc.rows || [])
     if (wbState.csvRaw) {
       const ta = el('textarea', 'wb-editor'); ta.id = 'wbCodeEditor'; ta.spellcheck = false; ta.value = doc.content || ''
       ta.oninput = () => { wbState.dirty = ta.value !== doc.content; dirtyBadge.classList.toggle('hidden', !wbState.dirty) }
@@ -1551,38 +1656,100 @@ function renderWorkbench() {
   if (doc.kind === 'xlsx') {
     const sheets = doc.sheets || []
     const cur = sheets[wbState.xlsxSheet] || sheets[0]
+    const saveBtn = el('button', 'btn primary', 'Save Excel')
+    saveBtn.onclick = async () => {
+      if (!wbState.xlsxEdits.size) { toast('No Excel cell changes to save'); return }
+      const updates = [...wbState.xlsxEdits.entries()].map(([k, value]) => {
+        const [row, col] = k.split(':').map(Number)
+        return { row, col, value }
+      })
+      try {
+        const res = await window.hub.workbenchSaveXlsx({ ...wbCtx(), file: doc.path, sheetIndex: wbState.xlsxSheet, cellUpdates: updates })
+        wbState.active = res.doc; wbState.xlsxEdits = new Map(); wbState.dirty = false
+        toast(`Saved ${res.updatedCells} cell(s) to ${doc.name} (backup created)`)
+        renderWorkbench()
+      } catch (e) { toast(errText(e), 6000) }
+    }
+    const statsBtn = el('button', 'btn' + (wbState.statsMode ? ' primary' : ''), 'Stats & Plot')
+    statsBtn.onclick = () => { wbState.statsMode = !wbState.statsMode; renderWorkbench() }
     const askBtn = el('button', 'btn', 'Analyze sheet in chat')
     askBtn.onclick = () => sendWorkbenchPrompt(`Analyze sheet "${cur?.name || 'Sheet1'}" in ${doc.rel} (${cur?.totalRows || 0} rows; header row: ${(cur?.rows?.[0] || []).slice(0, 12).join(', ')}) using Python: `)
     const openBtn = el('button', 'btn', 'Open in Excel')
     openBtn.onclick = () => window.hub.openFile(doc.path)
-    tb.append(askBtn, openBtn, el('span', 'spacer'), metaBadge)
+    tb.append(saveBtn, statsBtn, askBtn, openBtn, dirtyBadge, el('span', 'spacer'), metaBadge)
     if (sheets.length > 1) {
       const tabs = el('div', 'wb-tabs')
       sheets.forEach((sh, idx) => {
         const b = el('button', idx === wbState.xlsxSheet ? 'on' : '', `${esc(sh.name)} (${sh.totalRows})`)
-        b.onclick = () => { wbState.xlsxSheet = idx; renderWorkbench() }
+        b.onclick = () => { wbState.xlsxSheet = idx; wbState.xlsxEdits = new Map(); wbState.dirty = false; renderWorkbench() }
         tabs.appendChild(b)
       })
       body.appendChild(tabs)
     }
     if (!cur || !cur.rows.length) { body.appendChild(el('div', 'wb-empty muted small-print', 'This worksheet is empty.')); return }
+    if (wbState.statsMode) void renderTableStatsPanel(body, cur.rows[0] || [], cur.rows.slice(1))
     const wrap = el('div', 'wb-table-wrap')
     const tbl = el('table', 'wb-table')
-    tbl.innerHTML = `<thead><tr>${cur.rows[0].map((h, i) => `<th>${esc(h || `Col ${i + 1}`)}</th>`).join('')}</tr></thead>
-      <tbody>${cur.rows.slice(1).map(r => `<tr>${r.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody>`
-    wrap.appendChild(tbl); body.appendChild(wrap)
+    const thead = document.createElement('thead')
+    const htr = document.createElement('tr')
+    cur.rows[0].forEach((h, ci) => {
+      const th = document.createElement('th')
+      th.contentEditable = 'true'
+      th.textContent = h || `Col ${ci + 1}`
+      th.oninput = () => { wbState.xlsxEdits.set(`0:${ci}`, th.textContent); wbState.dirty = true; dirtyBadge.classList.remove('hidden') }
+      htr.appendChild(th)
+    })
+    thead.appendChild(htr)
+    const tbody = document.createElement('tbody')
+    cur.rows.slice(1).forEach((r, ri) => {
+      const tr = document.createElement('tr')
+      r.forEach((v, ci) => {
+        const td = document.createElement('td')
+        td.contentEditable = 'true'
+        td.textContent = v ?? ''
+        td.oninput = () => { wbState.xlsxEdits.set(`${ri + 1}:${ci}`, td.textContent); wbState.dirty = true; dirtyBadge.classList.remove('hidden') }
+        tr.appendChild(td)
+      })
+      tbody.appendChild(tr)
+    })
+    tbl.append(thead, tbody); wrap.appendChild(tbl); body.appendChild(wrap)
     return
   }
 
   if (doc.kind === 'docx') {
     const askBtn = el('button', 'btn', 'Edit with chat')
-    askBtn.onclick = () => sendWorkbenchPrompt(`Review and make formatting-preserving edits to ${doc.rel} using edit_word_document: `)
+    askBtn.onclick = () => sendWorkbenchPrompt(`Review ${doc.rel} and apply native Word Track Changes (redline_word_document) or margin comments (comment_word_document) for: `)
     const openBtn = el('button', 'btn', 'Open in Word')
     openBtn.onclick = () => window.hub.openFile(doc.path)
-    tb.append(askBtn, openBtn, el('span', 'spacer'), metaBadge)
+    tb.append(askBtn, openBtn)
+    if (doc.backupsCount > 0 || wbState.diffMode) {
+      const diffBtn = el('button', 'btn' + (wbState.diffMode ? ' primary' : ''), wbState.diffMode ? 'Document' : `Diff (${doc.backupsCount || 1})`)
+      diffBtn.onclick = () => { wbState.diffMode = !wbState.diffMode; renderWorkbench() }
+      tb.append(diffBtn)
+    }
+    tb.append(el('span', 'spacer'), metaBadge)
+    if (wbState.diffMode) { void renderWorkbenchDiffPanel(body, doc); return }
 
     const editBox = el('div', 'wb-docx-edit')
-    editBox.innerHTML = `<div class="row"><input id="wbDocxFind" placeholder="Exact text to find in Word doc"><input id="wbDocxRep" placeholder="Replacement text"><button class="btn primary" id="wbDocxApply">Replace</button></div>`
+    const modeTabs = el('div', 'wb-tabs')
+    modeTabs.style.padding = '0'
+    modeTabs.style.border = '0'
+    for (const [mKey, mLabel] of [['replace', 'Replace'], ['redline', 'Track Changes'], ['comment', 'Margin Comment']]) {
+      const b = el('button', wbState.docxMode === mKey ? 'on' : '', mLabel)
+      b.onclick = () => { wbState.docxMode = mKey; renderWorkbench() }
+      modeTabs.appendChild(b)
+    }
+    editBox.appendChild(modeTabs)
+    if (wbState.docxMode === 'comment') {
+      const row = el('div', 'row', '<input id="wbDocxFind" placeholder="Exact anchor text in document"><input id="wbDocxRep" placeholder="Review comment text"><button class="btn primary" id="wbDocxApply">Add comment</button>')
+      editBox.appendChild(row)
+    } else if (wbState.docxMode === 'redline') {
+      const row = el('div', 'row', '<input id="wbDocxFind" placeholder="Text to strike (<w:del>)"><input id="wbDocxRep" placeholder="Tracked insertion (<w:ins>)"><button class="btn primary" id="wbDocxApply">Apply redline</button>')
+      editBox.appendChild(row)
+    } else {
+      const row = el('div', 'row', '<input id="wbDocxFind" placeholder="Exact text to find in Word doc"><input id="wbDocxRep" placeholder="Replacement text"><button class="btn primary" id="wbDocxApply">Replace</button>')
+      editBox.appendChild(row)
+    }
     if (doc.placeholders?.length) {
       const phRow = el('div', 'small-print muted', `Placeholders found: ${doc.placeholders.map(p => `<code>{{${esc(p)}}}</code>`).join(' ')}`)
       editBox.appendChild(phRow)
@@ -1590,13 +1757,37 @@ function renderWorkbench() {
     body.appendChild(editBox)
     editBox.querySelector('#wbDocxApply').onclick = async () => {
       const find = editBox.querySelector('#wbDocxFind').value, replace = editBox.querySelector('#wbDocxRep').value
-      if (!find) { toast('Enter exact text to replace'); return }
+      if (!find) { toast('Enter exact target text from the Word document'); return }
       try {
-        const res = await window.hub.workbenchEditDocx({ ...wbCtx(), file: doc.path, replacements: [{ find, replace }] })
+        let res
+        if (wbState.docxMode === 'redline') {
+          res = await window.hub.workbenchRedlineDocx({ ...wbCtx(), file: doc.path, edits: [{ find, replace }] })
+          toast('Applied Word Track Changes redline (backup saved)')
+        } else if (wbState.docxMode === 'comment') {
+          if (!replace.trim()) { toast('Enter comment text'); return }
+          res = await window.hub.workbenchCommentDocx({ ...wbCtx(), file: doc.path, comments: [{ anchor: find, text: replace.trim() }] })
+          toast('Added native Word margin comment (backup saved)')
+        } else {
+          res = await window.hub.workbenchEditDocx({ ...wbCtx(), file: doc.path, replacements: [{ find, replace }] })
+          toast('Updated Word document (formatting preserved, backup saved)')
+        }
         wbState.active = res.doc
-        toast('Updated Word document (formatting preserved, backup saved)')
         renderWorkbench()
       } catch (e) { toast(errText(e), 6000) }
+    }
+
+    const ann = doc.annotations
+    if (ann && (ann.insertions?.length || ann.deletions?.length || ann.comments?.length)) {
+      const annBox = el('div', 'wb-ann-box')
+      const parts = []
+      if (ann.deletions?.length || ann.insertions?.length) {
+        parts.push(`<b>Track Changes:</b> ${ann.deletions.map(d => `<span class="wb-ann-del">${esc(d.text)}</span>`).join(' ')} ${ann.insertions.map(i => `<span class="wb-ann-ins">${esc(i.text)}</span>`).join(' ')}`)
+      }
+      if (ann.comments?.length) {
+        parts.push(`<b>Comments (${ann.comments.length}):</b> ` + ann.comments.map(c => `<em>${esc(c.author || 'Reviewer')}:</em> ${esc(c.text)}`).join(' · '))
+      }
+      annBox.innerHTML = parts.join('<br>')
+      body.appendChild(annBox)
     }
 
     const preview = el('div', 'wb-doc')
@@ -1813,34 +2004,308 @@ window.hub.onTeachingProgress(({ current, total, studentId }) => {
 function showRubricGrader() {
   missionState.selectedDef = null; missionState.selectedRunId = null
   const locals = realModels().filter(m => m.kind === 'ollama')
+  let canvasMeta = null
   const body = $('#missionsBody')
-  body.innerHTML = `<div class="lm-head"><h3>Rubric-Assisted Grader</h3><span class="mission-badge completed">strictly local-only · instructor sign-off required</span></div>
-    <p class="muted small-print">Student submissions never leave this computer. Quorum evaluates each file (.txt, .md, .docx, .pdf) against your rubric using a local Ollama model, computes totals deterministically, and exports a draft CSV + Markdown review packet for your final grading approval.</p>
+  body.innerHTML = `<div class="lm-head"><h3>Rubric &amp; Canvas Grader</h3><span class="mission-badge completed">strictly local-only · instructor sign-off required</span></div>
+    <p class="muted small-print">Student submissions never leave this computer. Quorum evaluates each file (.txt, .md, .docx, .pdf) against your rubric locally, optionally matches students to your exported Canvas Gradebook CSV, lets you review/adjust every score, and exports a Canvas-ready upload CSV + optional Word margin comments.</p>
     <label class="field"><span>Assignment name</span><input id="grName" placeholder="e.g. Lab 3 - Cardiovascular Physiology Report"></label>
     <label class="field"><span>Local student submissions folder</span><div class="row"><input id="grFolder" readonly placeholder="Choose folder containing student files..."><button class="btn" id="grPickFolder">Choose folder...</button></div></label>
+    <label class="field"><span>Optional Canvas Gradebook CSV export (for automatic student ID matching &amp; Canvas upload CSV)</span>
+      <div class="row"><input id="grCanvasCsv" readonly placeholder="Optional: choose Canvas Gradebook .csv export..."><button class="btn" id="grPickCanvas">Choose Canvas CSV...</button></div></label>
+    <label class="field hidden" id="grCanvasColField"><span>Target Canvas assignment column</span><select id="grCanvasCol"></select></label>
     <label class="field"><span>Local Ollama model (cloud models are blocked for student grading)</span><select id="grModel">${locals.map(m => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('') || '<option value="">No local Ollama model installed</option>'}</select></label>
     <label class="field"><span>Rubric (Markdown table, bullets like "- Accuracy (10 pts): ...", or JSON)</span><textarea id="grRubric" rows="6" placeholder="- Physiological accuracy (20 pts): Correctly explains Frank-Starling mechanism and preload.\n- Data interpretation (15 pts): Accurately interprets HR and stroke volume trends.\n- Clarity and citations (5 pts): Clear scientific writing."></textarea></label>
     <div class="row"><button class="btn primary" id="grRunBtn" ${locals.length ? '' : 'disabled'}>Draft local grading packet</button><span class="muted small-print" id="graderStatus"></span></div>
     <div id="grResult"></div>`
   $('#grPickFolder').onclick = async () => { const d = await window.hub.pickFolder(); if (d) $('#grFolder').value = d }
+  $('#grPickCanvas').onclick = async () => {
+    try {
+      const c = await window.hub.pickCanvasCsv()
+      if (!c) return
+      canvasMeta = c
+      $('#grCanvasCsv').value = c.file
+      const sel = $('#grCanvasCol')
+      sel.innerHTML = c.assignmentColumns.map(col => `<option value="${esc(col)}">${esc(col)}</option>`).join('')
+      $('#grCanvasColField').classList.toggle('hidden', !c.assignmentColumns.length)
+      toast(`Loaded Canvas gradebook (${c.studentCount} students, ${c.assignmentColumns.length} assignments)`)
+    } catch (e) { toast(errText(e), 6000) }
+  }
   $('#grRunBtn').onclick = async () => {
     const folder = $('#grFolder').value.trim(), rubricText = $('#grRubric').value.trim(), assignmentName = $('#grName').value.trim() || 'Assignment', modelId = $('#grModel').value
+    const canvasCsvFile = $('#grCanvasCsv').value.trim() || null
     if (!folder || !rubricText) { toast('Choose a submissions folder and paste your rubric'); return }
     const btn = $('#grRunBtn'); btn.disabled = true; $('#graderStatus').textContent = 'Starting local rubric evaluation...'
     try {
-      const res = await window.hub.gradeFolder({ folder, rubricText, assignmentName, modelId })
-      $('#graderStatus').textContent = `Finished ${res.submissionCount} submissions locally. Review packet ready.`
+      const res = await window.hub.gradeFolder({ folder, rubricText, assignmentName, modelId, canvasCsvFile })
+      $('#graderStatus').textContent = `Finished ${res.submissionCount} submissions locally.${canvasCsvFile ? ` Matched ${res.canvasMatchedCount} to Canvas.` : ''}`
       const out = $('#grResult'); out.innerHTML = ''
-      const card = el('div', 'mission-card', `<h4>Draft review packet ready (${res.submissionCount} students · Instructor approval required)</h4>
+      const card = el('div', 'mission-card', `<h4>Draft review packet ready (${res.submissionCount} students · Review &amp; approve scores below)</h4>
         <p class="muted small-print">CSV: ${esc(baseName(res.csvPath))} · Markdown: ${esc(baseName(res.mdPath))}</p>
-        <table class="usage"><thead><tr><th>Student</th><th>Draft total</th><th>Flags</th></tr></thead><tbody>${res.results.map(r => `<tr><td>${esc(r.studentId)}</td><td>${r.suggestedTotal} / ${r.totalMaxPoints} (${r.suggestedPercent}%)</td><td>${esc(r.flagsForInstructor.join('; ') || 'None')}</td></tr>`).join('')}</tbody></table>`)
+        <table class="usage"><thead><tr><th>Student</th>${canvasCsvFile ? '<th>Canvas Match</th>' : ''}<th>Draft</th><th>Approved Final</th><th>Flags</th><th>Word Comments</th></tr></thead>
+        <tbody>${res.results.map((r, idx) => `<tr>
+          <td>${esc(r.studentId)}</td>
+          ${canvasCsvFile ? `<td>${r.canvasStudent ? esc(`${r.canvasStudent.student} (${r.canvasStudent.canvasId})`) : '<span class="muted">Unmatched</span>'}</td>` : ''}
+          <td>${r.suggestedTotal} / ${r.totalMaxPoints} (${r.suggestedPercent}%)</td>
+          <td><input class="gr-final-score" data-idx="${idx}" data-canvas-id="${esc(r.canvasStudent?.canvasId || '')}" type="number" step="0.5" value="${r.suggestedTotal}" style="width:78px"></td>
+          <td>${esc(r.flagsForInstructor.join('; ') || 'None')}</td>
+          <td>${/\.docx$/i.test(r.filePath || '') ? `<button class="btn gr-comment-btn" data-idx="${idx}">Add comments</button>` : '<span class="muted small-print">—</span>'}</td>
+        </tr>`).join('')}</tbody></table>`)
+      card.querySelectorAll('.gr-comment-btn').forEach(b => {
+        b.onclick = async () => {
+          const rec = res.results[Number(b.dataset.idx)]
+          b.disabled = true
+          try {
+            const ann = await window.hub.annotateStudentDocx({ file: rec.filePath, record: rec })
+            toast(ann.annotated ? `Added ${ann.commentCount} Word comment(s) (backup saved)` : ann.reason)
+          } catch (e) { toast(errText(e), 6000) } finally { b.disabled = false }
+        }
+      })
       const row = el('div', 'row')
-      const oCsv = el('button', 'btn primary', 'Open Gradebook CSV'); oCsv.onclick = () => window.hub.openFile(res.csvPath)
-      const oMd = el('button', 'btn', 'Open Feedback Markdown'); oMd.onclick = () => window.hub.openFile(res.mdPath)
+      const oCsv = el('button', 'btn', 'Open Review CSV'); oCsv.onclick = () => window.hub.openFile(res.csvPath)
+      const oMd = el('button', 'btn', 'Open Feedback MD'); oMd.onclick = () => window.hub.openFile(res.mdPath)
       const f = el('button', 'btn', 'Show in folder'); f.onclick = () => window.hub.revealFile(res.csvPath)
-      row.append(oCsv, oMd, f); card.appendChild(row); out.appendChild(card)
+      row.append(oCsv, oMd, f)
+      if (canvasCsvFile && canvasMeta?.assignmentColumns?.length) {
+        const expCanvas = el('button', 'btn primary', 'Export Canvas Upload CSV')
+        expCanvas.onclick = async () => {
+          const assignmentColumn = $('#grCanvasCol').value
+          const approvedScores = [...card.querySelectorAll('.gr-final-score')]
+            .filter(inp => inp.dataset.canvasId)
+            .map(inp => ({ canvasId: inp.dataset.canvasId, finalScore: inp.value }))
+          try {
+            const cRes = await window.hub.exportCanvasCsv({ canvasCsvFile, outputDir: folder, assignmentColumn, approvedScores })
+            toast(`Exported Canvas upload CSV (${cRes.updatedCount} student grades)`)
+            window.hub.revealFile(cRes.csvPath)
+          } catch (e) { toast(errText(e), 7000) }
+        }
+        row.appendChild(expCanvas)
+      }
+      card.appendChild(row); out.appendChild(card)
     } catch (e) { $('#graderStatus').textContent = errText(e); toast(errText(e), 7000) }
     finally { btn.disabled = false }
+  }
+}
+
+function showExamGenerator() {
+  missionState.selectedDef = null; missionState.selectedRunId = null
+  const locals = realModels().filter(m => m.kind === 'ollama')
+  const body = $('#missionsBody')
+  body.innerHTML = `<div class="lm-head"><h3>Physiology Exam &amp; QTI Question Bank</h3><span class="mission-badge completed">local · Canvas QTI 1.2 + Word</span></div>
+    <p class="muted small-print">Generate MCQs, clinical physiology vignettes, and short-answer questions grounded in your indexed local library (textbooks &amp; slides). Exports a Canvas-importable QTI 1.2 .zip plus Student Exam and Instructor Answer Key Word documents.</p>
+    <div class="grid2">
+      <label class="field"><span>Exam / Quiz title</span><input id="exTitle" placeholder="e.g. Biol 2420 - Renal Physiology Quiz"></label>
+      <label class="field"><span>Topic focus</span><input id="exTopic" placeholder="e.g. Glomerular filtration, autoregulation, countercurrent multiplier"></label>
+    </div>
+    <label class="field"><span>Learning objectives (optional)</span><textarea id="exObj" rows="3" placeholder="LO1: Explain tubuloglomerular feedback..."></textarea></label>
+    <div class="grid2">
+      <label class="field"><span>MCQ / Vignette / Short-answer counts</span>
+        <div class="row"><input id="exMcq" type="number" min="0" max="30" value="6" title="MCQs"><input id="exVig" type="number" min="0" max="20" value="2" title="Clinical vignettes"><input id="exShort" type="number" min="0" max="15" value="2" title="Short answers"></div></label>
+      <label class="field"><span>Local Ollama model</span><select id="exModel">${locals.map(m => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('')}</select></label>
+    </div>
+    <label class="field"><span>Output folder</span><div class="row"><input id="exDir" value="${esc(effectiveNow().cwd || '')}" readonly><button class="btn" id="exPickDir">Choose...</button></div></label>
+    <div class="row"><button class="btn primary" id="exRunBtn" ${locals.length ? '' : 'disabled'}>Generate Exam &amp; Canvas QTI</button><span class="muted small-print" id="exStatus"></span></div>
+    <div id="exResult"></div>`
+  $('#exPickDir').onclick = async () => { const d = await window.hub.pickFolder(); if (d) $('#exDir').value = d }
+  $('#exRunBtn').onclick = async () => {
+    const title = $('#exTitle').value.trim(), topic = $('#exTopic').value.trim()
+    if (!topic && !title) { toast('Enter an exam title or physiology topic'); return }
+    const btn = $('#exRunBtn'); btn.disabled = true; $('#exStatus').textContent = 'Generating questions locally & building Canvas QTI 1.2 package...'
+    try {
+      const res = await window.hub.generateExam({
+        title: title || topic,
+        topic: topic || title,
+        objectives: $('#exObj').value.trim(),
+        mcqCount: +$('#exMcq').value || 0,
+        vignetteCount: +$('#exVig').value || 0,
+        shortCount: +$('#exShort').value || 0,
+        outputDir: $('#exDir').value.trim() || undefined,
+        modelId: $('#exModel').value,
+      })
+      $('#exStatus').textContent = `Generated ${res.bank.questions.length} questions (${res.bank.totalPoints} pts).`
+      const out = $('#exResult'); out.innerHTML = ''
+      const card = el('div', 'mission-card', `<h4>${esc(res.bank.title)} (${res.bank.questions.length} questions · ${res.bank.totalPoints} pts)</h4>
+        <p class="muted small-print">Canvas QTI: ${esc(baseName(res.qti.qtiPath))} · Student DOCX: ${esc(baseName(res.docx.studentPath))} · Answer Key: ${esc(baseName(res.docx.keyPath))}</p>`)
+      const row = el('div', 'row')
+      const b1 = el('button', 'btn primary', 'Show Canvas QTI .zip'); b1.onclick = () => window.hub.revealFile(res.qti.qtiPath)
+      const b2 = el('button', 'btn', 'Open Student Exam'); b2.onclick = () => window.hub.openFile(res.docx.studentPath)
+      const b3 = el('button', 'btn', 'Open Answer Key'); b3.onclick = () => window.hub.openFile(res.docx.keyPath)
+      row.append(b1, b2, b3); card.appendChild(row); out.appendChild(card)
+    } catch (e) { $('#exStatus').textContent = errText(e); toast(errText(e), 7000) } finally { btn.disabled = false }
+  }
+}
+
+function showStudyGuideBuilder() {
+  missionState.selectedDef = null; missionState.selectedRunId = null
+  const locals = realModels().filter(m => m.kind === 'ollama')
+  const body = $('#missionsBody')
+  body.innerHTML = `<div class="lm-head"><h3>Slide → Study Guide Builder</h3><span class="mission-badge completed">local · PPTX / PDF → DOCX</span></div>
+    <p class="muted small-print">Extract slides and speaker notes from a lecture PowerPoint (.pptx) or PDF locally and generate a structured exam-ready study guide with clinical correlations and practice check questions.</p>
+    <label class="field"><span>Lecture slide deck (.pptx or .pdf)</span><div class="row"><input id="sgFile" readonly placeholder="Choose lecture .pptx or .pdf..."><button class="btn" id="sgPickFile">Choose slides...</button></div></label>
+    <label class="field"><span>Focus learning objectives (optional)</span><textarea id="sgObj" rows="3" placeholder="Optional emphasis areas or exam objectives..."></textarea></label>
+    <label class="field"><span>Local Ollama model</span><select id="sgModel">${locals.map(m => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('')}</select></label>
+    <div class="row"><button class="btn primary" id="sgRunBtn" ${locals.length ? '' : 'disabled'}>Build Study Guide locally</button><span class="muted small-print" id="sgStatus"></span></div>
+    <div id="sgResult"></div>`
+  $('#sgPickFile').onclick = async () => { const f = await window.hub.pickLectureSlides(); if (f) $('#sgFile').value = f }
+  $('#sgRunBtn').onclick = async () => {
+    const file = $('#sgFile').value.trim()
+    if (!file) { toast('Choose a .pptx or .pdf lecture slide deck'); return }
+    const btn = $('#sgRunBtn'); btn.disabled = true; $('#sgStatus').textContent = 'Extracting slides and drafting study guide locally...'
+    try {
+      const res = await window.hub.buildStudyGuide({ file, objectives: $('#sgObj').value.trim(), modelId: $('#sgModel').value })
+      $('#sgStatus').textContent = `Created study guide from ${res.slideCount} slides.`
+      const out = $('#sgResult'); out.innerHTML = ''
+      const card = el('div', 'mission-card', `<h4>Study Guide Ready (${res.slideCount} slides)</h4><p class="muted small-print">${esc(baseName(res.docxPath))}</p>`)
+      const row = el('div', 'row')
+      const o1 = el('button', 'btn primary', 'Open Word Study Guide'); o1.onclick = () => window.hub.openFile(res.docxPath)
+      const o2 = el('button', 'btn', 'Save to Obsidian'); o2.onclick = () => saveAnswerToObsidian(res.markdown, `${res.title} Study Guide`, ['teaching', 'study-guide'])
+      const o3 = el('button', 'btn', 'Show in folder'); o3.onclick = () => window.hub.revealFile(res.docxPath)
+      row.append(o1, o2, o3); card.appendChild(row); out.appendChild(card)
+    } catch (e) { $('#sgStatus').textContent = errText(e); toast(errText(e), 7000) } finally { btn.disabled = false }
+  }
+}
+
+// ---------- Phase 1 & 4: Local Semantic Library, Citation Verifier, Audio Recorder & Obsidian ----------
+window.hub.onRagProgress(p => {
+  const elP = $('#ragProgressText')
+  if (elP) elP.textContent = p.stage === 'embed' ? p.file : `Indexing (${p.current}/${p.total}): ${p.file}`
+})
+
+async function renderLibrarySettings() {
+  $('#setObsidianVault').value = state.settings.obsidianVault || ''
+  $('#setObsidianSubfolder').value = state.settings.obsidianSubfolder || 'Quorum Notes'
+  const box = $('#ragCollectionList')
+  box.innerHTML = '<div class="muted small-print">Loading local library...</div>'
+  try {
+    const cols = await window.hub.ragList()
+    box.innerHTML = ''
+    if (!cols.length) {
+      box.appendChild(el('div', 'muted small-print', 'No folders indexed yet. Click "+ Add folder to library" (e.g., Box\\Books, SOPs, protocols) or "Index Obsidian vault".'))
+      return
+    }
+    for (const c of cols) {
+      const row = el('div', 'skill-row')
+      const modeTxt = c.mode === 'hybrid' ? 'embeddinggemma + BM25' : c.mode === 'lexical' ? 'keyword index' : 'not indexed yet'
+      row.innerHTML = `<div class="lm-head"><b>${esc(c.name)}</b><span class="skill-state">${c.fileCount || 0} files · ${c.chunkCount || 0} chunks · ${esc(modeTxt)}</span></div>
+        <p class="small-print muted">${esc(c.folder)}</p><div class="lm-foot"></div>`
+      const foot = row.querySelector('.lm-foot')
+      const idxBtn = el('button', 'btn primary', c.lastIndexedAt ? 'Re-index' : 'Index now')
+      idxBtn.onclick = async () => {
+        idxBtn.disabled = true; idxBtn.textContent = 'Indexing...'
+        try {
+          const res = await window.hub.ragIndex(c.id)
+          $('#ragProgressText').textContent = `Done: ${res.indexedFiles} indexed, ${res.skippedFiles} unchanged (${res.totalChunks} chunks, ${res.mode}).${res.warning ? ` ${res.warning}` : ''}`
+          await renderLibrarySettings()
+        } catch (e) { toast(errText(e), 7000) } finally { idxBtn.disabled = false }
+      }
+      const rmBtn = el('button', 'btn danger', 'Remove')
+      rmBtn.onclick = async () => { await window.hub.ragRemove(c.id); await renderLibrarySettings() }
+      foot.append(idxBtn, rmBtn); box.appendChild(row)
+    }
+  } catch (e) { box.innerHTML = `<div class="error">${esc(errText(e))}</div>` }
+}
+
+let lastCitationAudit = null
+async function verifyMessageCitations(text, title = 'Citation Audit') {
+  $('#citeSummary').textContent = 'Verifying DOIs, PMIDs, and ClinicalTrials.gov NCT IDs...'
+  $('#citeBody').innerHTML = ''
+  $('#citeBack').classList.add('on')
+  lastCitationAudit = null
+  try {
+    const audit = await window.hub.verifyCitations({ text, chatId: state.chat?.id || null, projectId: state.chat?.projectId || state.newProjectId || null })
+    lastCitationAudit = { ...audit, title }
+    const s = audit.summary
+    $('#citeSummary').textContent = s.total
+      ? `Checked ${s.total} identifier(s): ${s.verified} verified · ${s.mismatch} warning/mismatch · ${s.notFound} not found${s.errors ? ` · ${s.errors} lookup errors` : ''}.`
+      : 'No explicit DOIs, PMIDs, or NCT trial IDs were detected in this message.'
+    const body = $('#citeBody'); body.innerHTML = ''
+    for (const r of audit.results || []) {
+      const card = el('div', 'cite-card')
+      const rec = r.record
+      const meta = rec
+        ? (rec.kind === 'nct'
+          ? `<b>${esc(rec.title)}</b><br><span class="small-print muted">${esc(rec.status || '')}${rec.phases?.length ? ` · ${esc(rec.phases.join('/'))}` : ''} · Sponsor: ${esc(rec.sponsor || 'N/A')}${rec.enrollment != null ? ` · n=${rec.enrollment}` : ''}</span>`
+          : `<b>${esc(rec.title)}</b><br><span class="small-print muted">${esc((rec.authors || []).slice(0, 4).join(', '))}${rec.year ? ` (${rec.year})` : ''}${rec.journal ? ` · ${esc(rec.journal)}` : ''}</span>`)
+        : '<span class="small-print muted">No matching authoritative record found.</span>'
+      card.innerHTML = `<div class="lm-head"><code>${esc(r.kind.toUpperCase() + ': ' + r.id)}</code><span class="cite-badge ${esc(r.status)}">${esc(r.status.replace('_', ' '))}</span></div>
+        <div style="margin-top:4px">${meta}</div>
+        ${r.issues?.length ? `<div class="small-print" style="color:var(--danger);margin-top:4px">${esc(r.issues.join(' '))}</div>` : ''}`
+      body.appendChild(card)
+    }
+  } catch (e) {
+    $('#citeSummary').textContent = errText(e)
+  }
+}
+
+async function saveAnswerToObsidian(body, title = 'Quorum Note', tags = []) {
+  try {
+    const project = projectById(state.chat?.projectId || state.newProjectId)?.name || ''
+    const res = await window.hub.saveObsidianNote({ title, body, tags, project, source: 'quorum-chat' })
+    toast(`Saved to Obsidian: ${res.rel}`)
+  } catch (e) { toast(errText(e), 7000) }
+}
+
+const recState = { recorder: null, chunks: [], stream: null, timer: null, startedAt: 0 }
+function openNoteRecorder() {
+  $('#noteRecBack').classList.add('on')
+  $('#recResult').innerHTML = ''
+  $('#recWhisperHint').textContent = 'Checking local Whisper transcription availability...'
+  window.hub.detectWhisper({ projectId: state.chat?.projectId || state.newProjectId || null }).then(info => {
+    $('#recWhisperHint').textContent = info.available
+      ? `On-device transcription ready (${info.engine} via ${info.python}). Audio stays 100% local.`
+      : `Local Whisper not installed yet (${info.installHint}). You can still paste rough notes below to summarize & save to Obsidian.`
+  }).catch(() => { $('#recWhisperHint').textContent = '' })
+}
+function stopRecTimer() { if (recState.timer) { clearInterval(recState.timer); recState.timer = null } }
+async function startAudioRecording() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    recState.stream = stream
+    recState.chunks = []
+    const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm'
+    const recorder = new MediaRecorder(stream, { mimeType: mime })
+    recState.recorder = recorder
+    recorder.ondataavailable = e => { if (e.data && e.data.size > 0) recState.chunks.push(e.data) }
+    recorder.onstop = async () => {
+      stopRecTimer()
+      try { stream.getTracks().forEach(t => t.stop()) } catch {}
+      $('#recStartBtn').classList.remove('hidden')
+      $('#recPauseBtn').classList.add('hidden')
+      $('#recStopBtn').classList.add('hidden')
+      if (!recState.chunks.length) { $('#recStatus').textContent = 'No audio captured.'; return }
+      $('#recStatus').textContent = 'Transcribing locally on-device...'
+      const blob = new Blob(recState.chunks, { type: mime })
+      const reader = new FileReader()
+      reader.onloadend = async () => {
+        try {
+          const res = await window.hub.transcribeAudio({
+            base64: reader.result,
+            mimeType: mime,
+            title: $('#recNoteTitle').value.trim() || 'voice-note',
+            projectId: state.chat?.projectId || state.newProjectId || null,
+          })
+          const ta = $('#recTranscript')
+          ta.value = ta.value.trim() ? `${ta.value.trim()}\n\n${res.text}` : res.text
+          $('#recStatus').textContent = `Transcribed ${res.durationSec || 0}s locally via ${res.engine}.`
+        } catch (e) {
+          $('#recStatus').textContent = errText(e)
+          toast(errText(e), 7000)
+        }
+      }
+      reader.readAsDataURL(blob)
+    }
+    recorder.start(500)
+    recState.startedAt = Date.now()
+    $('#recStartBtn').classList.add('hidden')
+    $('#recPauseBtn').classList.remove('hidden')
+    $('#recStopBtn').classList.remove('hidden')
+    $('#recPauseBtn').textContent = 'Pause'
+    recState.timer = setInterval(() => {
+      const sec = Math.floor((Date.now() - recState.startedAt) / 1000)
+      const mm = String(Math.floor(sec / 60)).padStart(2, '0'), ss = String(sec % 60).padStart(2, '0')
+      $('#recStatus').innerHTML = `<span class="rec-dot"></span>Recording ${mm}:${ss} (local)`
+    }, 500)
+  } catch (e) {
+    toast(`Microphone access unavailable: ${errText(e)}`, 6000)
   }
 }
 
@@ -2413,6 +2878,84 @@ function wire() {
   $('#missionNewBtn').onclick = () => showNewMissionEditor()
   $('#toolSyllabusBtn').onclick = showSyllabusReviser
   $('#toolGraderBtn').onclick = showRubricGrader
+  $('#toolExamBtn').onclick = showExamGenerator
+  $('#toolStudyGuideBtn').onclick = showStudyGuideBuilder
+  $('#noteRecorderBtn').onclick = openNoteRecorder
+  $('#recCancel').onclick = () => { if (recState.recorder?.state === 'recording') recState.recorder.stop(); $('#noteRecBack').classList.remove('on') }
+  $('#recStartBtn').onclick = startAudioRecording
+  $('#recPauseBtn').onclick = () => {
+    if (!recState.recorder) return
+    if (recState.recorder.state === 'recording') { recState.recorder.pause(); $('#recPauseBtn').textContent = 'Resume' }
+    else if (recState.recorder.state === 'paused') { recState.recorder.resume(); $('#recPauseBtn').textContent = 'Pause' }
+  }
+  $('#recStopBtn').onclick = () => { if (recState.recorder && recState.recorder.state !== 'inactive') recState.recorder.stop() }
+  $('#recSaveBtn').onclick = async () => {
+    const transcript = $('#recTranscript').value.trim()
+    if (!transcript) { toast('Record audio or enter a transcript first'); return }
+    const btn = $('#recSaveBtn'); btn.disabled = true; btn.textContent = 'Summarizing locally...'
+    try {
+      const tags = $('#recNoteTags').value.split(',').map(s => s.trim()).filter(Boolean)
+      const links = $('#recNoteLinks').value.split(',').map(s => s.trim()).filter(Boolean)
+      const project = projectById(state.chat?.projectId || state.newProjectId)?.name || ''
+      const res = await window.hub.summarizeAudioNote({
+        title: $('#recNoteTitle').value.trim() || 'Voice Note',
+        transcript,
+        mode: $('#recNoteMode').value,
+        tags,
+        links,
+        project,
+        saveToObsidian: true,
+      })
+      $('#recResult').innerHTML = `<div class="mission-card"><b>Saved to Obsidian:</b> ${esc(res.obsidian?.rel || '')}</div>`
+      toast(`Saved note to Obsidian: ${res.obsidian?.rel || ''}`)
+    } catch (e) { toast(errText(e), 7000) } finally { btn.disabled = false; btn.textContent = 'Summarize locally & save to Obsidian' }
+  }
+  $('#citeClose').onclick = () => $('#citeBack').classList.remove('on')
+  $('#citeCopyBib').onclick = () => { if (lastCitationAudit?.bibtex) { navigator.clipboard.writeText(lastCitationAudit.bibtex); toast('Copied BibTeX') } else toast('No verified entries to export') }
+  $('#citeCopyRis').onclick = () => { if (lastCitationAudit?.ris) { navigator.clipboard.writeText(lastCitationAudit.ris); toast('Copied RIS (Zotero-ready)') } else toast('No verified entries to export') }
+  $('#citeSaveObsidian').onclick = async () => {
+    if (!lastCitationAudit) return
+    const lines = (lastCitationAudit.results || []).map(r => `- **${r.kind.toUpperCase()}: ${r.id}** [${r.status}] — ${r.record?.title || 'Not found'}${r.issues?.length ? ` (${r.issues.join('; ')})` : ''}`)
+    const body = `## Citation Verification Audit\n\n${$('#citeSummary').textContent}\n\n${lines.join('\n')}${lastCitationAudit.bibtex ? `\n\n### BibTeX\n\`\`\`bibtex\n${lastCitationAudit.bibtex}\n\`\`\`` : ''}`
+    await saveAnswerToObsidian(body, `${lastCitationAudit.title || 'Citation'} Audit`, ['citations', 'literature'])
+  }
+  $('#ragAddBtn').onclick = async () => {
+    try {
+      const col = await window.hub.ragAdd({})
+      if (!col) return
+      toast(`Added "${col.name}" — click Index now to build local embeddings`)
+      await renderLibrarySettings()
+    } catch (e) { toast(errText(e), 6000) }
+  }
+  $('#ragAddObsidianBtn').onclick = async () => {
+    const vault = $('#setObsidianVault').value.trim() || state.settings.obsidianVault
+    if (!vault) { toast('Choose your Obsidian vault folder below first'); return }
+    try {
+      const col = await window.hub.ragAdd({ name: 'Obsidian Vault', folder: vault })
+      if (!col) return
+      await renderLibrarySettings()
+      toast('Added Obsidian Vault — indexing now...')
+      const res = await window.hub.ragIndex(col.id)
+      $('#ragProgressText').textContent = `Indexed Obsidian Vault: ${res.totalFiles} files, ${res.totalChunks} chunks (${res.mode}).`
+      await renderLibrarySettings()
+    } catch (e) { toast(errText(e), 7000) }
+  }
+  $('#ragSearchBtn').onclick = async () => {
+    const q = $('#ragSearchInput').value.trim()
+    if (!q) return
+    const out = $('#ragSearchResults'); out.innerHTML = '<div class="muted small-print">Searching locally...</div>'
+    try {
+      const res = await window.hub.ragSearch({ query: q, topK: 6 })
+      out.innerHTML = ''
+      if (!res.results?.length) { out.appendChild(el('div', 'muted small-print', 'No matching passages found.')); return }
+      for (const r of res.results) {
+        const card = el('div', 'mission-card', `<div class="lm-head"><b>${esc(r.fileName)}</b><span class="muted small-print">${esc(r.locator)} · score ${r.score} (${esc(res.mode)})</span></div><p class="small-print">${esc(r.text.slice(0, 320))}${r.text.length > 320 ? '…' : ''}</p>`)
+        out.appendChild(card)
+      }
+    } catch (e) { out.innerHTML = `<div class="error">${esc(errText(e))}</div>` }
+  }
+  $('#pickObsidianVault').onclick = async () => { const d = await window.hub.pickFolder(); if (d) { await saveSetting({ obsidianVault: d }); $('#setObsidianVault').value = d; toast(`Obsidian vault set to ${d}`) } }
+  $('#setObsidianSubfolder').onchange = e => saveSetting({ obsidianSubfolder: e.target.value.trim() || 'Quorum Notes' })
   $('#returnAutoChip').onclick = () => { setModel('auto'); toast('Returned to Auto (local-first)') }
   $('#newChat').onclick = () => newChat()
   $('#attach').onclick = async () => { const f = await window.hub.pickFiles(); state.files.push(...f.filter(p => !state.files.includes(p))); renderComposer() }
@@ -2506,7 +3049,7 @@ function wire() {
       await refreshSkills(); await renderSkillManager(); await inspectSkill(result.id)
     } catch (e) { toast(errText(e), 7000) } finally { button.disabled = false }
   }
-  for (const id of ['settingsBack', 'chatSettingsBack', 'projectBack', 'missionsBack', 'wbNewBack']) $('#' + id).addEventListener('mousedown', e => { if (e.target.id === id) $('#' + id).classList.remove('on') })
+  for (const id of ['settingsBack', 'chatSettingsBack', 'projectBack', 'missionsBack', 'wbNewBack', 'citeBack', 'noteRecBack']) $('#' + id).addEventListener('mousedown', e => { if (e.target.id === id) $('#' + id).classList.remove('on') })
   $('#setModel').onchange = e => saveSetting({ defaultModel: e.target.value })
   $('#setPermission').onchange = e => saveSetting({ permission: e.target.value })
   $('#setTheme').onchange = e => saveSetting({ theme: e.target.value })

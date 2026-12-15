@@ -7,12 +7,15 @@ const { spawn } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
 const cheerio = require('cheerio')
 const { createExecutionLedger } = require('./orchestration')
+const { formatLibraryResultsForPrompt } = require('./rag')
+const Citations = require('./citations')
+const { applyDocxRedlines, addDocxComments } = require('./docx_edit')
 
 const SKIP = new Set(['node_modules', '.git', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', '.cache', '.quorum-backups'])
 const TEXTISH = /\.(txt|md|markdown|csv|tsv|json|ya?ml|xml|html?|css|js|mjs|cjs|ts|tsx|jsx|py|r|R|rmd|qmd|ipynb|tex|bib|sh|ps1|bat|ini|toml|cfg|log|sql|java|c|cpp|h|hpp|cs|go|rs|rb|php|m|jl|swift|kt)$/i
 const MAX_READ = 60_000
 
-function toolDefs({ edit, commands, web, writeDoc, editWord, editWordStructure, runScience, templateLibrary, skillReader, skillId, skillReaders = [] }) {
+function toolDefs({ edit, commands, web, writeDoc, editWord, editWordStructure, runScience, templateLibrary, localLibrary, skillReader, skillId, skillReaders = [] }) {
   const fn = (name, description, properties, required = []) => ({ type: 'function', function: { name, description, parameters: { type: 'object', properties, required } } })
   const p = { type: 'string', description: 'Path relative to the working folder' }
   const defs = [
@@ -25,7 +28,11 @@ function toolDefs({ edit, commands, web, writeDoc, editWord, editWordStructure, 
     fn('edit_file', 'Change part of an existing file: replace one exact piece of text (old_text, copied exactly from the file, must appear once) with new_text. This saves the change to the file on disk.', { path: p, old_text: { type: 'string' }, new_text: { type: 'string' } }, ['path', 'old_text', 'new_text']),
   )
   if (writeDoc) defs.push(fn('create_word_document', 'Create a real Word DOCX from complete Markdown content. Existing files are never overwritten.', { path: p, markdown: { type: 'string' } }, ['path', 'markdown']))
-  if (editWord) defs.push(fn('edit_word_document', 'Populate or edit exact text in an existing Word DOCX while retaining unaffected document XML and run formatting. Creates a verified backup first. Each find string must exist in the document.', { path: p, replacements: { type: 'array', minItems: 1, maxItems: 100, items: { type: 'object', properties: { find: { type: 'string' }, replace: { type: 'string' } }, required: ['find', 'replace'] } } }, ['path', 'replacements']))
+  if (editWord) defs.push(
+    fn('edit_word_document', 'Populate or edit exact text in an existing Word DOCX while retaining unaffected document XML and run formatting. Creates a verified backup first. Each find string must exist in the document.', { path: p, replacements: { type: 'array', minItems: 1, maxItems: 100, items: { type: 'object', properties: { find: { type: 'string' }, replace: { type: 'string' } }, required: ['find', 'replace'] } } }, ['path', 'replacements']),
+    fn('redline_word_document', 'Apply native Microsoft Word Track Changes (<w:del>/<w:ins> redlines) to an existing DOCX while preserving formatting and creating a verified backup.', { path: p, edits: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'object', properties: { find: { type: 'string' }, replace: { type: 'string' } }, required: ['find', 'replace'] } }, author: { type: 'string', description: 'Optional reviewer name, default Quorum' } }, ['path', 'edits']),
+    fn('comment_word_document', 'Add native Microsoft Word margin comments attached to exact anchor text in an existing DOCX while preserving formatting and creating a verified backup.', { path: p, comments: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'object', properties: { anchor: { type: 'string' }, text: { type: 'string' } }, required: ['anchor', 'text'] } }, author: { type: 'string', description: 'Optional reviewer name, default Quorum' } }, ['path', 'comments']),
+  )
   if (editWordStructure) defs.push(fn('edit_word_structure', 'Insert/delete exact paragraphs, add headings, or insert a table after one uniquely matching paragraph in an existing DOCX. Unchanged document package parts are preserved, a backup is created, and the result is verified.', { path: p, operations: { type: 'array', minItems: 1, maxItems: 30, items: { type: 'object', properties: { type: { type: 'string', enum: ['insertParagraph', 'insertHeading', 'deleteParagraph', 'insertTable'] }, anchor: { type: 'string' }, text: { type: 'string' }, level: { type: 'integer', minimum: 1, maximum: 6 }, rows: { type: 'array', items: { type: 'array', items: { type: 'string' } } } }, required: ['type', 'anchor'] } } }, ['path', 'operations']))
   if (templateLibrary) defs.push(
     fn('list_templates', 'List imported document templates in the Quorum template library along with their discovered {{PLACEHOLDER}} fields and required fields.', {}),
@@ -36,9 +43,15 @@ function toolDefs({ edit, commands, web, writeDoc, editWord, editWordStructure, 
   if (readers.length) defs.push(fn('read_skill_resource', `Read a supporting reference or template from an enabled skill only when needed. Available skills: ${readers.map(s => `${s.name} (${s.id})`).join(', ')}.`, readers.length === 1
     ? { path: { type: 'string', description: 'Path relative to the active skill folder, such as references/guide.md' } }
     : { skill: { type: 'string', description: 'Skill name or id from the available skill list' }, path: { type: 'string', description: 'Path relative to that skill folder' } }, readers.length === 1 ? ['path'] : ['skill', 'path']))
+  if (localLibrary) defs.push(
+    fn('search_library', 'Semantically search the user\'s indexed local library (textbooks, slides, SOPs, protocols, notes) on-device using local embeddings + keyword matching. Returns exact file, page/slide, and verbatim excerpts. 100% private and offline.', { query: { type: 'string' }, top_k: { type: 'integer', minimum: 1, maximum: 12, description: 'Default 5' } }, ['query']),
+  )
   if (web) defs.push(
     fn('web_search', 'Search the web. Returns titles, links and snippets. Use plain search terms only, never private data.', { query: { type: 'string' } }, ['query']),
     fn('fetch_url', 'Read a web page (http or https) as text.', { url: { type: 'string' } }, ['url']),
+    fn('search_pubmed', 'Search PubMed for peer-reviewed biomedical literature. Returns verified PMIDs, DOIs, titles, authors, journals, and years.', { query: { type: 'string' }, max_results: { type: 'integer', minimum: 1, maximum: 15 } }, ['query']),
+    fn('search_clinical_trials', 'Search ClinicalTrials.gov API v2 for clinical trials. Returns verified NCT IDs, titles, statuses, phases, sponsors, and enrollment.', { query: { type: 'string' }, max_results: { type: 'integer', minimum: 1, maximum: 15 } }, ['query']),
+    fn('verify_citations', 'Deterministically verify DOIs, PMIDs, and NCT trial IDs mentioned in text against Crossref, PubMed, and ClinicalTrials.gov. Reports verified, mismatched, retracted, or not-found references and generates BibTeX.', { text: { type: 'string' } }, ['text']),
     fn('github', 'Read from GitHub (repositories, files, issues, pull requests, releases, code search), including the user\'s private repositories. Give the GitHub REST API path, for example "/repos/OWNER/REPO", "/repos/OWNER/REPO/contents/PATH", "/repos/OWNER/REPO/readme", "/repos/OWNER/REPO/issues", "/users/NAME/repos", "/user/repos", "/search/repositories?q=TERMS". Read-only.', { path: { type: 'string' } }, ['path']),
     fn('zenodo_search', 'Search Zenodo for datasets, software and papers. Returns titles, DOIs, record ids and file links.', { query: { type: 'string' } }, ['query']),
     fn('git_clone', 'Copy a git repository (GitHub, GitLab, Bitbucket, Codeberg or any git URL) into a new folder inside the working folder, then work with its files.', { url: { type: 'string' }, folder: { type: 'string', description: 'New folder, relative to the working folder. Default: the repository name' }, full_history: { type: 'boolean', description: 'Default false (latest version only)' } }, ['url']),
@@ -50,7 +63,7 @@ function toolDefs({ edit, commands, web, writeDoc, editWord, editWordStructure, 
 }
 
 // root: the chat's folder. level: { full, commands[] }. readDoc(file): text of PDF/Word/other docs.
-function makeTools({ root, extraRoots = [], level, readDoc, writeDoc, editWord, editWordStructure, runScience, templateLibrary = null, allowedTemplateIds = null, skillReader, skillId, skillReaders = [], onFile, onActivity, signal, web = false, readChars = MAX_READ }) {
+function makeTools({ root, extraRoots = [], level, readDoc, writeDoc, editWord, editWordStructure, runScience, templateLibrary = null, allowedTemplateIds = null, localLibrary = null, skillReader, skillId, skillReaders = [], onFile, onActivity, signal, web = false, readChars = MAX_READ }) {
   const executionLedger = createExecutionLedger()
   root = path.resolve(root)
   const roots = [root, ...extraRoots.map(r => path.resolve(r))]
@@ -288,6 +301,24 @@ function makeTools({ root, extraRoots = [], level, readDoc, writeDoc, editWord, 
       onFile?.(result.backup); onFile?.(abs)
       return `Updated ${show(abs)}; verified backup: ${result.backup}; ${Object.values(result.replacements).reduce((n, x) => n + x, 0)} targeted replacement(s) verified.`
     },
+    redline_word_document({ path: rel, edits, author = 'Quorum' }) {
+      if (!editWord) throw new Error('Word redlining is unavailable')
+      const abs = inside(rel)
+      if (!/\.docx$/i.test(abs)) throw new Error('Choose an existing .docx document')
+      const result = applyDocxRedlines(abs, edits, { author })
+      if (!result.verified) throw new Error('The redlined Word document did not pass verification')
+      onFile?.(result.backup); onFile?.(abs)
+      return `Applied ${result.redlines} Word Track Changes redline(s) to ${show(abs)} by ${result.author}; verified backup: ${result.backup}.`
+    },
+    comment_word_document({ path: rel, comments, author = 'Quorum' }) {
+      if (!editWord) throw new Error('Word commenting is unavailable')
+      const abs = inside(rel)
+      if (!/\.docx$/i.test(abs)) throw new Error('Choose an existing .docx document')
+      const result = addDocxComments(abs, comments, { author, initials: String(author || 'QR').slice(0, 2).toUpperCase() })
+      if (!result.verified) throw new Error('The commented Word document did not pass verification')
+      onFile?.(result.backup); onFile?.(abs)
+      return `Added ${result.comments.length} Word margin comment(s) to ${show(abs)} by ${result.author}; verified backup: ${result.backup}.`
+    },
     edit_word_structure({ path: rel, operations }) {
       if (!editWordStructure) throw new Error('Structural Word editing is unavailable')
       const abs = inside(rel)
@@ -335,6 +366,25 @@ function makeTools({ root, extraRoots = [], level, readDoc, writeDoc, editWord, 
       for (const artifact of result.artifacts || []) onFile?.(artifact.path)
       onFile?.(result.recordPath)
       return JSON.stringify({ status: result.status, exitCode: result.exitCode, runtime: result.runtime, inputs: result.inputs, artifacts: result.artifacts, recordPath: result.recordPath, verified: result.verified, stdout: result.stdout, stderr: result.stderr })
+    },
+    async search_library({ query, top_k = 5 }) {
+      if (!localLibrary) throw new Error('Local semantic library is not configured')
+      const res = await localLibrary.search(String(query || ''), { topK: Math.max(1, Math.min(12, Number(top_k) || 5)) })
+      return formatLibraryResultsForPrompt(res).slice(0, READ)
+    },
+    async search_pubmed({ query, max_results = 6 }) {
+      const items = await Citations.searchPubMed(query, { maxResults: max_results })
+      if (!items.length) return 'No PubMed articles found.'
+      return items.map((r, i) => `${i + 1}. ${r.title} (${r.year || 'n.d.'}) — ${r.authors.slice(0, 3).join(', ')}${r.authors.length > 3 ? ' et al.' : ''}. ${r.journal}. PMID: ${r.pmid}${r.doi ? ` | DOI: ${r.doi}` : ''}\n   ${r.url}`).join('\n')
+    },
+    async search_clinical_trials({ query, max_results = 6 }) {
+      const items = await Citations.searchClinicalTrials(query, { maxResults: max_results })
+      if (!items.length) return 'No ClinicalTrials.gov studies found.'
+      return items.map((r, i) => `${i + 1}. ${r.nctId}: ${r.title} [${r.status || 'Unknown'}${r.phases?.length ? ` · ${r.phases.join('/')}` : ''}] — Sponsor: ${r.sponsor || 'N/A'}${r.enrollment != null ? ` (n=${r.enrollment})` : ''}\n   ${r.url}`).join('\n')
+    },
+    async verify_citations({ text }) {
+      const audit = await Citations.verifyCitationsInText(text)
+      return JSON.stringify(audit, null, 2).slice(0, READ)
     },
     async read_skill_resource({ skill, path: rel }) {
       const selected = readers.find(s => s.id === skill || s.name === skill) || (readers.length === 1 ? readers[0] : null)
@@ -398,15 +448,15 @@ function makeTools({ root, extraRoots = [], level, readDoc, writeDoc, editWord, 
     list_files: `Listed ${a.path || '.'}`, read_file: `Read ${a.path}`, search_files: `Searched for "${a.pattern}"`,
     web_search: `Searched the web for "${a.query}"`, fetch_url: `Read ${a.url}`, github: `Read GitHub ${a.path}`,
     zenodo_search: `Searched Zenodo for "${a.query}"`, git_clone: `Cloned ${a.url}`, git_pull: `Pulled ${a.path}`, download_file: `Downloaded ${a.url}`,
-    write_file: `Wrote ${a.path}`, edit_file: `Edited ${a.path}`, edit_word_document: `Edited Word document ${a.path}`, edit_word_structure: `Updated Word document structure ${a.path}`, create_word_document: `Created Word document ${a.path}`, list_templates: 'Listed document templates', populate_template: `Populated template into ${a.path}`, run_scientific_script: `Ran scientific script ${a.path}`, read_skill_resource: `Read skill resource ${a.path}`, run_command: `Ran ${String(a.command).slice(0, 80)}`,
+    write_file: `Wrote ${a.path}`, edit_file: `Edited ${a.path}`, edit_word_document: `Edited Word document ${a.path}`, redline_word_document: `Redlined Word document ${a.path}`, comment_word_document: `Commented on Word document ${a.path}`, edit_word_structure: `Updated Word document structure ${a.path}`, create_word_document: `Created Word document ${a.path}`, list_templates: 'Listed document templates', populate_template: `Populated template into ${a.path}`, run_scientific_script: `Ran scientific script ${a.path}`, read_skill_resource: `Read skill resource ${a.path}`, search_library: `Searched local library for "${a.query}"`, search_pubmed: `Searched PubMed for "${a.query}"`, search_clinical_trials: `Searched ClinicalTrials.gov for "${a.query}"`, verify_citations: 'Verified citations via PubMed/Crossref/ClinicalTrials.gov', run_command: `Ran ${String(a.command).slice(0, 80)}`,
   }[name] || name)
   return {
-    defs: toolDefs({ edit: true, commands, web, writeDoc, editWord, editWordStructure, runScience, templateLibrary, skillReader, skillId, skillReaders: readers }),
+    defs: toolDefs({ edit: true, commands, web, writeDoc, editWord, editWordStructure, runScience, templateLibrary, localLibrary, skillReader, skillId, skillReaders: readers }),
     describe,
     async call(name, args) {
-      if (!Object.hasOwn(run, name) || !toolDefs({ edit: true, commands, web, writeDoc, editWord, editWordStructure, runScience, templateLibrary, skillReader, skillId, skillReaders: readers }).some(d => d.function.name === name)) return `Unknown tool ${name}.`
+      if (!Object.hasOwn(run, name) || !toolDefs({ edit: true, commands, web, writeDoc, editWord, editWordStructure, runScience, templateLibrary, localLibrary, skillReader, skillId, skillReaders: readers }).some(d => d.function.name === name)) return `Unknown tool ${name}.`
       const input = args || {}
-      const sideEffecting = new Set(['write_file', 'edit_file', 'create_word_document', 'edit_word_document', 'edit_word_structure', 'populate_template', 'run_command', 'git_clone', 'git_pull', 'download_file'])
+      const sideEffecting = new Set(['write_file', 'edit_file', 'create_word_document', 'edit_word_document', 'redline_word_document', 'comment_word_document', 'edit_word_structure', 'populate_template', 'run_command', 'git_clone', 'git_pull', 'download_file'])
       const stable = value => Array.isArray(value) ? `[${value.map(stable).join(',')}]` : value && typeof value === 'object' ? `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${stable(value[k])}`).join(',')}}` : JSON.stringify(value)
       try {
         const action = () => run[name](input)

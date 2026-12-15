@@ -516,3 +516,19 @@ table.usage td:last-child { text-align: right; font-variant-numeric: tabular-num
 .wb-type-chips .chip { height: 26px; font-size: 12px; padding: 0 9px; }
 .wb-new-error { color: var(--danger); font-size: 12.5px; margin: 4px 0 0; }
 .wb-new-error.hidden { display: none; }
+.wb-diff { font: 12.5px/1.55 var(--mono); background: var(--code); padding: 10px 12px; overflow: auto; flex: 1; white-space: pre-wrap; }
+.wb-diff .diff-add { background: rgba(79, 179, 120, .18); color: #8ce0ad; display: block; padding: 0 6px; }
+.wb-diff .diff-del { background: rgba(229, 120, 109, .18); color: #f2a29b; display: block; padding: 0 6px; }
+.wb-diff .diff-same { color: var(--muted); display: block; padding: 0 6px; }
+.wb-stats-box { padding: 12px 14px; border-bottom: 1px solid var(--line); background: var(--surface); display: flex; flex-direction: column; gap: 10px; max-height: 55%; overflow: auto; }
+.wb-plot-svg { width: 100%; max-width: 520px; height: 170px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
+.wb-ann-box { padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--surface-2); font-size: 12.5px; }
+.wb-ann-ins { color: #6ab87a; text-decoration: underline; }
+.wb-ann-del { color: var(--danger); text-decoration: line-through; }
+.cite-card { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; background: var(--surface); }
+.cite-badge { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px; text-transform: uppercase; }
+.cite-badge.verified { background: rgba(106, 184, 122, .16); color: #6ab87a; }
+.cite-badge.mismatch { background: rgba(228, 173, 69, .18); color: #e4ad45; }
+.cite-badge.not_found, .cite-badge.error { background: var(--danger-soft); color: var(--danger); }
+.rec-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--danger); margin-right: 6px; animation: pulse 1s infinite; }
+.sep { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
