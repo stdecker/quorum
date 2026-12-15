@@ -2332,18 +2332,73 @@ function wire() {
     const first = [...(e.dataTransfer?.files || [])].map(f => window.hub.pathOf(f)).find(Boolean)
     if (first) await openInWorkbench(first)
   })
-  $('#wbNewBtn').onclick = async () => {
-    const rel = prompt('New file name inside this workspace (e.g. analysis.py, simulation.R, notes.md, data.csv, draft.docx):', 'analysis.py')
-    if (!rel || !rel.trim()) return
+  const openNewWorkbenchModal = () => {
+    const folder = wbState.folder || wbState.cwd || effectiveNow().cwd || ''
+    $('#wbNewName').value = 'analysis.py'
+    $('#wbNewFolder').value = folder
+    $('#wbNewError').textContent = ''
+    $('#wbNewError').classList.add('hidden')
+    $('#wbNewBack').classList.add('on')
+    const inp = $('#wbNewName')
+    inp.focus()
+    const dot = inp.value.lastIndexOf('.')
+    inp.setSelectionRange(0, dot > 0 ? dot : inp.value.length)
+  }
+  const createNewWorkbenchFile = async () => {
+    const rel = $('#wbNewName').value.trim()
+    const folder = $('#wbNewFolder').value.trim() || wbState.folder || wbState.cwd || undefined
+    const errEl = $('#wbNewError')
+    if (!rel) {
+      errEl.textContent = 'Enter a file name (for example analysis.py or notes.md).'
+      errEl.classList.remove('hidden')
+      $('#wbNewName').focus()
+      return
+    }
+    const btn = $('#wbNewCreate')
+    btn.disabled = true
+    errEl.classList.add('hidden')
     try {
-      const doc = await window.hub.workbenchCreate({ ...wbCtx(), relPath: rel.trim() })
+      const ctx = { ...wbCtx(), ...(folder ? { folder } : {}) }
+      const doc = await window.hub.workbenchCreate({ ...ctx, relPath: rel })
+      if (folder && folder !== wbState.chatCwd) wbState.folder = folder
       wbState.active = doc; wbState.dirty = false
-      await refreshWorkbenchList()
+      $('#wbNewBack').classList.remove('on')
+      await refreshWorkbenchList(true)
       $('#wbFileSelect').value = doc.path
       renderWorkbench()
       toast(`Created ${doc.rel}`)
+    } catch (e) {
+      errEl.textContent = errText(e)
+      errEl.classList.remove('hidden')
+    } finally {
+      btn.disabled = false
+    }
+  }
+  $('#wbNewBtn').onclick = openNewWorkbenchModal
+  $('#wbNewCancel').onclick = () => $('#wbNewBack').classList.remove('on')
+  $('#wbNewCreate').onclick = createNewWorkbenchFile
+  $('#wbNewName').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); createNewWorkbenchFile() }
+    if (e.key === 'Escape') { e.preventDefault(); $('#wbNewBack').classList.remove('on') }
+  })
+  $('#wbNewPickFolder').onclick = async () => {
+    try {
+      const res = await window.hub.workbenchPickFolder()
+      if (res?.folder) $('#wbNewFolder').value = res.folder
     } catch (e) { toast(errText(e), 6000) }
   }
+  document.querySelectorAll('#wbNewTypes button').forEach(btn => {
+    btn.onclick = () => {
+      const ext = btn.dataset.ext || '.py'
+      const inp = $('#wbNewName')
+      const cur = inp.value.trim() || 'untitled'
+      const next = /\.[^\\/.\s]+$/.test(cur) ? cur.replace(/\.[^\\/.\s]+$/, ext) : `${cur}${ext}`
+      inp.value = next
+      inp.focus()
+      const dot = inp.value.lastIndexOf('.')
+      inp.setSelectionRange(0, dot > 0 ? dot : inp.value.length)
+    }
+  })
   const divider = $('#splitDivider')
   divider.addEventListener('mousedown', e => {
     e.preventDefault(); divider.classList.add('dragging')
@@ -2451,7 +2506,7 @@ function wire() {
       await refreshSkills(); await renderSkillManager(); await inspectSkill(result.id)
     } catch (e) { toast(errText(e), 7000) } finally { button.disabled = false }
   }
-  for (const id of ['settingsBack', 'chatSettingsBack', 'projectBack', 'missionsBack']) $('#' + id).addEventListener('mousedown', e => { if (e.target.id === id) $('#' + id).classList.remove('on') })
+  for (const id of ['settingsBack', 'chatSettingsBack', 'projectBack', 'missionsBack', 'wbNewBack']) $('#' + id).addEventListener('mousedown', e => { if (e.target.id === id) $('#' + id).classList.remove('on') })
   $('#setModel').onchange = e => saveSetting({ defaultModel: e.target.value })
   $('#setPermission').onchange = e => saveSetting({ permission: e.target.value })
   $('#setTheme').onchange = e => saveSetting({ theme: e.target.value })

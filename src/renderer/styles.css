@@ -512,3 +512,7 @@ table.usage td:last-child { text-align: right; font-variant-numeric: tabular-num
 .wb-folder-bar span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wb-pdf { flex: 1; width: 100%; min-height: 400px; border: 0; background: #2b2b28; }
 .workbench.drag-over { outline: 2px dashed var(--accent); outline-offset: -4px; }
+.wb-type-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: -4px 0 12px; }
+.wb-type-chips .chip { height: 26px; font-size: 12px; padding: 0 9px; }
+.wb-new-error { color: var(--danger); font-size: 12.5px; margin: 4px 0 0; }
+.wb-new-error.hidden { display: none; }

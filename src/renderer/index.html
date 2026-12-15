@@ -356,6 +356,27 @@
     </div>
   </div>
 
+  <!-- new workbench file -->
+  <div class="modal-back" id="wbNewBack">
+    <div class="modal" role="dialog" aria-labelledby="wbNewTitle">
+      <h2 id="wbNewTitle">New file in Workbench</h2>
+      <label class="field"><span>File name (or subfolder/file)</span>
+        <input id="wbNewName" placeholder="analysis.py" spellcheck="false"></label>
+      <div class="wb-type-chips" id="wbNewTypes">
+        <button class="chip" type="button" data-ext=".py">Python (.py)</button>
+        <button class="chip" type="button" data-ext=".R">R script (.R)</button>
+        <button class="chip" type="button" data-ext=".csv">CSV data (.csv)</button>
+        <button class="chip" type="button" data-ext=".md">Markdown (.md)</button>
+        <button class="chip" type="button" data-ext=".docx">Word (.docx)</button>
+        <button class="chip" type="button" data-ext=".js">JavaScript (.js)</button>
+      </div>
+      <label class="field"><span>Folder</span>
+        <div class="row"><input id="wbNewFolder" readonly><button class="btn" type="button" id="wbNewPickFolder">Choose...</button></div></label>
+      <p class="wb-new-error hidden" id="wbNewError"></p>
+      <div class="modal-actions"><button class="btn" type="button" id="wbNewCancel">Cancel</button><button class="btn primary" type="button" id="wbNewCreate">Create</button></div>
+    </div>
+  </div>
+
   <div class="lightbox" id="lightbox"><img id="lightboxImg" alt=""></div>
   <div class="toast" id="toast"></div>
 

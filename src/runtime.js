@@ -29,4 +29,38 @@ function classifyBackendError(message) {
 function fallbackTitle(text) {
   return String(text || '').replace(/\s+/g, ' ').trim().split(' ').slice(0, 7).join(' ').slice(0, 60) || 'New chat'
 }
-module.exports = { backendEnv, cooldown, classifyBackendError, fallbackTitle }
+function shouldDisableHardwareAcceleration(settings = {}, { platform = process.platform, env = process.env } = {}) {
+  if (env?.QUORUM_GPU === '1') return false
+  if (env?.QUORUM_GPU === '0') return true
+  if (typeof settings?.hardwareAcceleration === 'boolean') return !settings.hardwareAcceleration
+  return platform === 'win32'
+}
+function normalizeWindowBounds(saved, displays = []) {
+  const fallback = { width: 1280, height: 860, maximized: false }
+  if (!saved || typeof saved !== 'object') return fallback
+  const width = Math.max(760, Math.round(Number(saved.width) || 1280))
+  const height = Math.max(520, Math.round(Number(saved.height) || 860))
+  const hasPos = Number.isFinite(saved.x) && Number.isFinite(saved.y)
+  const areas = (displays || []).map(d => d?.workArea || d?.bounds).filter(a => a && a.width > 0 && a.height > 0)
+  let maximized = !!saved.maximized
+  if (!areas.length) {
+    if (!hasPos || saved.x <= -4 || saved.y <= -4) return { width, height, maximized: maximized || (hasPos && saved.x <= -4 && saved.y <= -4) }
+    return { x: Math.round(saved.x), y: Math.round(saved.y), width, height, maximized }
+  }
+  const primary = areas[0]
+  const matching = hasPos
+    ? areas.find(a => saved.x + width > a.x + 60 && saved.x < a.x + a.width - 60 && saved.y + height > a.y + 40 && saved.y < a.y + a.height - 40)
+    : primary
+  const target = matching || primary
+  // Legacy maximized Windows bounds often had x=-8, y=-8 with full workArea dimensions.
+  if (!maximized && hasPos && saved.x <= target.x - 4 && saved.y <= target.y - 4 && width >= target.width - 16 && height >= target.height - 16) {
+    return { width: Math.min(1280, target.width), height: Math.min(860, target.height), maximized: true }
+  }
+  const clampedW = Math.min(width, target.width)
+  const clampedH = Math.min(height, target.height)
+  if (!hasPos || !matching) return { width: clampedW, height: clampedH, maximized }
+  const x = Math.min(Math.max(Math.round(saved.x), target.x), target.x + Math.max(0, target.width - clampedW))
+  const y = Math.min(Math.max(Math.round(saved.y), target.y), target.y + Math.max(0, target.height - clampedH))
+  return { x, y, width: clampedW, height: clampedH, maximized }
+}
+module.exports = { backendEnv, cooldown, classifyBackendError, fallbackTitle, shouldDisableHardwareAcceleration, normalizeWindowBounds }

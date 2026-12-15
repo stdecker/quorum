@@ -1,11 +1,11 @@
 // Quorum: main process. Owns the window, chat and project storage, file reading and model calls.
-const { app, BrowserWindow, ipcMain, dialog, shell, nativeTheme, nativeImage, Notification } = require('electron')
+const { app, BrowserWindow, ipcMain, dialog, shell, nativeTheme, nativeImage, Notification, screen } = require('electron')
 const path = require('node:path')
 const fs = require('node:fs')
 const os = require('node:os')
 const { execFile } = require('node:child_process')
 const B = require('./backends')
-const { cooldown, classifyBackendError, fallbackTitle } = require('./runtime')
+const { cooldown, classifyBackendError, fallbackTitle, shouldDisableHardwareAcceleration, normalizeWindowBounds } = require('./runtime')
 const { createWord } = require('./word')
 const { editDocx, editDocxStructure } = require('./docx_edit')
 const { SkillManager, suggestSkills, stageSkillWorkspace } = require('./skills')
@@ -50,6 +50,34 @@ const USER = () => app.getPath('userData')
 const CHATS = () => path.join(USER(), 'chats')
 const SETTINGS = () => path.join(USER(), 'settings.json')
 const PROJECTS = () => path.join(USER(), 'projects.json')
+const APP_LOG = () => path.join(USER(), 'logs', 'quorum.log')
+function logAppEvent(level, message) {
+  try {
+    const file = APP_LOG()
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    try {
+      if (fs.existsSync(file) && fs.statSync(file).size > 200_000) {
+        const tail = fs.readFileSync(file, 'utf8').slice(-80_000)
+        fs.writeFileSync(file, tail, 'utf8')
+      }
+    } catch {}
+    fs.appendFileSync(file, `${new Date().toISOString()} [${level}] ${String(message || '')}\n`, 'utf8')
+  } catch {}
+}
+// On Windows hybrid-GPU machines (e.g., AMD iGPU + NVIDIA dGPU running Ollama), Chromium's GPU
+// process frequently crashes once on startup during DirectComposition / shader cache init and
+// auto-restarts. Disable hardware acceleration by default on Windows unless explicitly opted in.
+try {
+  const earlySettings = (() => { try { return JSON.parse(fs.readFileSync(SETTINGS(), 'utf8')) } catch { return {} } })()
+  if (shouldDisableHardwareAcceleration(earlySettings)) {
+    app.disableHardwareAcceleration()
+  }
+} catch {}
+process.on('uncaughtException', err => logAppEvent('error', `uncaughtException: ${err?.stack || err?.message || err}`))
+process.on('unhandledRejection', err => logAppEvent('error', `unhandledRejection: ${err?.stack || err?.message || err}`))
+app.on('child-process-gone', (_e, details) => {
+  logAppEvent('warn', `child-process-gone: ${JSON.stringify(details)}`)
+})
 const MAX_FILE_CHARS = 90_000
 const running = new ConversationTaskRegistry() // independent AbortController per conversation
 const pulls = new Map() // model name -> AbortController
@@ -1412,14 +1440,17 @@ const themeOf = s => (s.theme === 'system' ? (nativeTheme.shouldUseDarkColors ? 
 function applyTheme() {
   const s = getSettings()
   nativeTheme.themeSource = s.theme === 'system' ? 'system' : s.theme
-  if (win && !win.isDestroyed()) win.setTitleBarOverlay({ ...OVERLAY[themeOf(s)], height: 40 })
+  if (win && !win.isDestroyed()) {
+    try { win.setTitleBarOverlay({ ...OVERLAY[themeOf(s)], height: 40 }) } catch {}
+  }
 }
 function createWindow() {
   const s = getSettings()
   nativeTheme.themeSource = s.theme === 'system' ? 'system' : s.theme
   const t = themeOf(s)
+  const bounds = normalizeWindowBounds(s.bounds, screen.getAllDisplays())
   win = new BrowserWindow({
-    width: s.bounds?.width || 1280, height: s.bounds?.height || 860, x: s.bounds?.x, y: s.bounds?.y,
+    width: bounds.width, height: bounds.height, x: bounds.x, y: bounds.y,
     minWidth: 760, minHeight: 520, show: false, title: 'Quorum',
     backgroundColor: t === 'light' ? '#f7f6f3' : '#1b1b1a',
     titleBarStyle: 'hidden', titleBarOverlay: { ...OVERLAY[t], height: 40 },
@@ -1431,9 +1462,40 @@ function createWindow() {
     if (completionDot.isEmpty()) completionDot = nativeImage.createFromDataURL('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAO0lEQVR4nGNQ3pLCQAnGJfEfBybKAFyasRpCqmYMQ8jRjGIIuZrhhowaQEUDKI5GqiQkqiRlqmQmkjAAKo/WdEg8NC4AAAAASUVORK5CYII=')
     win.on('focus', () => win.setOverlayIcon(null, ''))
   }
+  let shown = false
+  const showWindow = () => {
+    if (shown || !win || win.isDestroyed()) return
+    shown = true
+    if (bounds.maximized) win.maximize()
+    win.show()
+    if (TEST && process.env.QUORUM_SCRIPT) { win.webContents.setBackgroundThrottling(false); void runTestScript() }
+  }
+  const showFallback = setTimeout(showWindow, 2500)
+  win.once('ready-to-show', () => { clearTimeout(showFallback); showWindow() })
+  win.on('close', () => {
+    clearTimeout(showFallback)
+    if (!TEST && !win.isDestroyed()) {
+      const normal = win.getNormalBounds()
+      setSettings({ bounds: { ...normal, maximized: win.isMaximized() } })
+    }
+  })
+  let rendererReloads = 0
+  let lastRendererCrashAt = 0
+  win.webContents.on('render-process-gone', (_e, details) => {
+    logAppEvent('error', `render-process-gone: ${JSON.stringify(details)}`)
+    if (details?.reason === 'clean-exit' || details?.reason === 'killed') return
+    const now = Date.now()
+    if (now - lastRendererCrashAt > 30_000) rendererReloads = 0
+    lastRendererCrashAt = now
+    if (rendererReloads < 2 && win && !win.isDestroyed()) {
+      rendererReloads++
+      win.loadFile(path.join(__dirname, 'renderer', 'index.html'))
+    }
+  })
+  win.webContents.on('did-fail-load', (_e, code, desc, url) => {
+    logAppEvent('error', `did-fail-load (${code}): ${desc} [${url}]`)
+  })
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'))
-  win.once('ready-to-show', () => { win.show(); if (TEST && process.env.QUORUM_SCRIPT) { win.webContents.setBackgroundThrottling(false); void runTestScript() } })
-  win.on('close', () => { if (!TEST) setSettings({ bounds: win.getBounds() }) })
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' } })
   win.webContents.on('will-navigate', (e, url) => { if (!url.startsWith('file:')) { e.preventDefault(); if (/^https?:/.test(url)) shell.openExternal(url) } })
   nativeTheme.on('updated', () => { applyTheme(); send('theme:changed', themeOf(getSettings())) })
@@ -1804,6 +1866,7 @@ app.whenReady().then(() => {
   })
   handle('workbench:create', arg => {
     const { cwd } = workbenchContext(arg)
+    workbenchExtraRoots.add(cwd)
     return Workbench.createWorkbenchFile(cwd, arg.relPath, arg.initialContent || '')
   })
   handle('workbench:editDocx', arg => {
