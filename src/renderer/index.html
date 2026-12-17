@@ -295,7 +295,7 @@
             <option value="ask">Ask every time</option>
             <option value="never">Never; stay on this PC</option>
           </select></label>
-          <label class="field"><span>Move on when a model hasn't finished after this many minutes (0 = wait as long as it takes; the last model on the list always gets to finish)</span><input id="setAutoMinutes" type="number" min="0" max="60" step="0.5"></label>
+          <label class="field"><span>Move on when a model hasn't finished after this many minutes (0 = wait as long as it takes; the last model on the list, and one that has already written files, always get to finish)</span><input id="setAutoMinutes" type="number" min="0" max="60" step="0.5"></label>
           <label class="check-row"><input type="checkbox" id="setAutoCheck"> Check answers from free models and move up when they fall short</label>
           <label class="check-row"><input type="checkbox" id="setAutoTitle"> Name new chats with a local model after the first answer (stays on this computer)</label>
           <details class="budget-settings"><summary>Optional per-task resource budgets</summary>

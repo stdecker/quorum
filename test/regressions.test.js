@@ -166,3 +166,10 @@ test('built-in tasks update an untouched copy and leave an edited one alone', t 
   seedBuiltinWorkflows(engine, record)
   assert.equal(engine.getMission(b.id).name, 'My version')
 })
+
+test('a question about kidney function or a class is not a coding request, and a literature search is not routine', () => {
+  const { fastRoute } = require('../src/auto')
+  for (const q of ['Search the literature for kidney function in sloths. How is renal function measured?', 'Find recent papers on cardiac function']) assert.equal(fastRoute({ text: q }), null, q)
+  for (const q of ['What is the function of the loop of Henle?', 'Give me a warm-up question for my class']) assert.equal(fastRoute({ text: q }).code, false, q)
+  for (const q of ['Write a helper function that returns the mean', 'Write a python class for samples', 'Why does this function call fail?']) assert.equal(fastRoute({ text: q }).code, true, q)
+})

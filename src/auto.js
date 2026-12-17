@@ -126,9 +126,10 @@ const unfoundedClaim = (answer, toolLog) => {
 const CODE_FILE_EXT = /\.(py|r|js|mjs|cjs|ts|tsx|jsx|sql|sh|ps1|html?|css|json|ya?ml)$/i
 const DOC_FILE_EXT = /\.(docx|xlsx|pptx|csv|tsv|pdf|md)$/i
 const EDIT_INTENT = /\b(edit|fix|change|add|update|implement|refactor|modify|write|create|populate|revise|insert|replace|debug)\b/i
-const CODE_INTENT = /\b(python|rscript|script|function|class|regex|sql|javascript|typescript|pandas|scipy|matplotlib|plot|simulate|simulation|debug|traceback|syntax error|refactor|unit test)\b/i
+// "function" and "class" only count next to a programming word: "kidney function" and "my class" are not code.
+const CODE_INTENT = /\b(python|rscript|script|(?:helper|async|callback|recursive|js|code|this|lambda) function|function (?:that (?:returns|takes)|returns|signature|call)|(?:base|parent|abstract|data) class|regex|sql|javascript|typescript|pandas|scipy|matplotlib|plot|simulate|simulation|debug|traceback|syntax error|refactor|unit test)\b/i
 const HARD_INTENT = /\b(full review|manuscript review|peer review|protocol|informed consent|irb application|statistical analysis plan|sap\b|mixed[- ]effects|regulatory submission|nih grant|f32|r01|k99|sample size|power calculation)\b/i
-const WEB_INTENT = /\b(search the web|look up online|latest|current|pubmed|zenodo|github repo|fetch url|http:\/\/|https:\/\/)\b/i
+const WEB_INTENT = /\b(search the web|(?:search|check|scan|review) the (?:\w+ )?literature|literature (?:search|review)|(?:find|search for|look for) (?:\w+ ){0,3}(?:papers|studies|articles)|look up online|latest|current|pubmed|zenodo|github repo|fetch url|http:\/\/|https:\/\/)\b/i
 
 // Instant 0 ms deterministic router for unambiguous requests; returns null when the LLM router should decide.
 function fastRoute(question, { activeFile = null, selectedSkills = [], hasHistory = false } = {}) {

@@ -240,7 +240,11 @@ module.exports = (host) => {
         const attempt = new AbortController(), onStop = () => attempt.abort()
         signal.addEventListener('abort', onStop, { once: true })
         let timedOut = false, stalled = false, hadProgress = false
-        const timer = mins > 0 && !lastLevel ? setTimeout(() => { timedOut = true; attempt.abort() }, mins * 60_000) : null
+        const timer = mins > 0 && !lastLevel ? setTimeout(() => {
+          // Once it has written files no other model can take over, so it gets to finish (the stall watchdog still runs).
+          if (reply.outputs.length) return
+          timedOut = true; attempt.abort()
+        }, mins * 60_000) : null
         let stallTimer = null
         const armStall = ms => {
           clearTimeout(stallTimer)
