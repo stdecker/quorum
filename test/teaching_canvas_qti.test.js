@@ -107,3 +107,51 @@ test('Exam generator exports Canvas QTI 1.2 ZIP and Student/Answer-Key DOCX pair
 
   fs.rmSync(tmp, { recursive: true, force: true })
 })
+
+test('Canvas QTI 1.2 exporter supports multi-answer questions and randomized question groups (selection_number)', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'quorum-qti-groups-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const quiz = {
+    title: 'Sample Quiz Bank',
+    questions: [
+      {
+        type: 'multi_answer',
+        stem: 'Select all statements true of an electric kettle:',
+        options: ['Needs electricity', 'Boils water', 'Keeps food frozen', 'Has a spout'],
+        correctIndices: [0, 1, 3],
+        rationale: 'A kettle uses electricity to boil water and pours it from a spout.',
+        points: 0.5,
+      },
+    ],
+    questionGroups: [
+      {
+        title: 'Kitchen Question Pool',
+        pickCount: 1,
+        pointsPerItem: 1,
+        questions: [
+          { type: 'short_answer', stem: 'Explain how to make toast without burning it.', sampleAnswer: 'Medium heat, and watch the color.', points: 1 },
+          { type: 'short_answer', stem: 'Describe how to brew tea for two people.', sampleAnswer: 'Boil water, steep the leaves, then pour two cups.', points: 1 },
+        ],
+      },
+    ],
+  }
+  const qtiOut = path.join(tmp, 'exam1-qti.zip')
+  const qti = Teaching.exportQtiZip(qtiOut, quiz)
+  assert.equal(qti.verified, true)
+  assert.equal(qti.questionCount, 3)
+  assert.equal(qti.groupCount, 1)
+  assert.equal(qti.totalPoints, 1.5)
+
+  const z = unzipSync(fs.readFileSync(qtiOut))
+  const xmlName = Object.keys(z).find(k => k.endsWith('.xml') && k !== 'imsmanifest.xml')
+  const xml = Buffer.from(z[xmlName]).toString('utf8')
+  assert.match(xml, /multiple_answers_question/)
+  assert.match(xml, /rcardinality="Multiple"/)
+  assert.match(xml, /<not><varequal respident="response1">opt_2<\/varequal><\/not>/)
+  assert.match(xml, /<selection_number>1<\/selection_number>/)
+  assert.match(xml, /<points_per_item>1<\/points_per_item>/)
+  assert.match(xml, /Kitchen Question Pool/)
+
+  const pair = await Teaching.exportExamDocxPair(tmp, quiz)
+  assert.equal(pair.verified, true)
+})
