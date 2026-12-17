@@ -39,6 +39,9 @@ test('guided clinical workflow runs 0-token template inspection, interactive fee
 
   seedBuiltinWorkflows(engine)
   assert.ok(engine.listMissions().length >= BUILTIN_WORKFLOWS.length)
+  const sprintWf = engine.getMission('teaching-case-sprint-session')
+  assert.ok(sprintWf)
+  assert.equal(sprintWf.steps[0].agent, 'course-developer')
   // Re-seeding does not overwrite user edits.
   const custom = engine.getMission('clinical-protocol-icf-guided')
   custom.description = 'User customized'
@@ -96,7 +99,7 @@ test('local-only locked missions never escalate to cloud even if escalateNextSte
     return { text: 'Local-only response', modelId: 'ollama:local' }
   })
   seedBuiltinWorkflows(engine)
-  const paused = await engine.runMission('teaching-syllabus-reviser', 'Update Fall 2025 to Spring 2026')
+  const paused = await engine.runMission('teaching-student-grading-qa', 'Review flagged Exam 1 FRQ disagreements')
   assert.equal(paused.status, 'needs-feedback')
   assert.equal(paused.pendingFeedback.canEscalate, false)
   const done = await engine.submitFeedback(paused.runId, { feedback: 'Looks good', escalateNextStep: true })
@@ -161,4 +164,96 @@ test('GitHub skill browser discovers repos with SKILL.md and checkGitHubUpdates 
   assert.equal(updates[0].installedCommit, 'aaa1111111111111')
   assert.equal(updates[0].latestCommit, 'bbb2222222222222')
   assert.equal(updates[0].latestMessage, 'Update IRB checklist')
+})
+
+test('guided research-horizon-brief workflow runs 0-token multi-source fetch, local triage pause, synthesis, and 0-token citation audit', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quorum-horizon-wf-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+
+  const corpusPath = path.join(dir, 'horizon-corpus.json')
+  const bibPath = path.join(dir, 'verified-citations.bib')
+  const stepCalls = []
+  let fetchedArgs = null
+
+  const engine = new MissionEngine(dir, async (step, prompt) => {
+    stepCalls.push({ name: step.name, agent: step.agent, escalateToCloud: !!step.escalateToCloud })
+    if (step.outputKey === 'triage_plan') {
+      assert.match(prompt, /PMID: 40112233/)
+      assert.match(prompt, /2026-11-15 to 2026-12-15/)
+      return { text: 'Cluster 1: Optical SpO2 calibration (PMID: 40112233). Clarifying question: focus on clinical validation?', modelId: 'ollama:gemma4:e4b', validation: { usedCloud: false } }
+    }
+    if (step.outputKey === 'advances_brief') {
+      assert.match(prompt, /Focus on clinical validation/)
+      return {
+        text: '## Executive Snapshot\n- Multi-wavelength PPG reduced ARMS error to 1.6% in n=210 adults (PMID: 40112233; DOI: 10.1038/s41746-026-0001).\n- Trial NCT06543210 posted results.',
+        modelId: step.escalateToCloud ? 'claude-sonnet' : 'ollama:gemma4:e4b',
+        validation: { usedCloud: !!step.escalateToCloud },
+      }
+    }
+    return { text: 'unexpected', modelId: 'ollama:gemma4:e4b' }
+  })
+
+  seedBuiltinWorkflows(engine)
+  const def = engine.getMission('research-horizon-brief')
+  assert.ok(def)
+  assert.equal(def.supportsHorizon, true)
+  assert.equal(def.steps[0].type, 'horizon_fetch')
+  assert.equal(def.steps[3].type, 'citation_verify')
+
+  const hooks = {
+    fetchHorizon: async args => {
+      fetchedArgs = args
+      fs.writeFileSync(corpusPath, JSON.stringify({ topic: args.topic }), 'utf8')
+      return {
+        dateRange: { fromDate: '2026-11-15', toDate: '2026-12-15', label: 'past 30 days' },
+        counts: { total: 2, peerReviewed: 1, preprints: 0, clinicalTrials: 1, deduplicatedMerged: 0 },
+        sourceStatus: { pubmed: { ok: true, count: 1 }, clinicaltrials: { ok: true, count: 1 } },
+        formatted: '# Research Horizon Corpus\n1. Multi-wavelength PPG SpO2 (PMID: 40112233 | DOI: 10.1038/s41746-026-0001)\n2. NCT06543210',
+        artifacts: [corpusPath],
+      }
+    },
+    verifyCitations: async ({ text }) => {
+      assert.match(text, /PMID: 40112233/)
+      assert.match(text, /NCT06543210/)
+      fs.writeFileSync(bibPath, '@article{rivera2026, title={PPG SpO2}}\n', 'utf8')
+      return {
+        summary: { total: 3, verified: 3, mismatch: 0, notFound: 0, errors: 0 },
+        results: [
+          { kind: 'pmid', id: '40112233', status: 'verified', record: { title: 'PPG SpO2', year: 2026 }, issues: [] },
+          { kind: 'doi', id: '10.1038/s41746-026-0001', status: 'verified', record: { title: 'PPG SpO2', year: 2026 }, issues: [] },
+          { kind: 'nct', id: 'NCT06543210', status: 'verified', record: { title: 'Wearable Validation', year: 2025 }, issues: [] },
+        ],
+        artifacts: [bibPath],
+      }
+    },
+  }
+
+  // Step 1 (0-token fetch) + Step 2 (local triage) → pauses for user feedback.
+  const s1 = await engine.runMission('research-horizon-brief', 'wearable SpO2 accuracy', {
+    fields: { timeframe: '30d', sources: ['pubmed', 'openalex', 'biorxiv', 'medrxiv', 'clinicaltrials'] },
+    ...hooks,
+  })
+  assert.equal(s1.status, 'needs-feedback')
+  assert.equal(fetchedArgs.timeframe, '30d')
+  assert.equal(stepCalls.length, 1)
+  assert.equal(stepCalls[0].agent, 'research-horizon')
+
+  // Submit feedback + escalate ONLY synthesis step → Step 3 runs synthesis, Step 4 runs deterministic citation audit.
+  const done = await engine.submitFeedback(s1.runId, { feedback: 'Focus on clinical validation outcomes.', escalateNextStep: true, ...hooks })
+  assert.equal(done.status, 'completed')
+  assert.equal(stepCalls.length, 2)
+  assert.equal(stepCalls[1].escalateToCloud, true)
+
+  const run = engine.getRun(s1.runId)
+  assert.equal(run.history.length, 4)
+  assert.equal(run.history[0].model, 'deterministic')
+  assert.match(run.history[0].verifiedArtifacts[0].sha256, /^[0-9a-f]{64}$/)
+  assert.equal(run.history[3].model, 'deterministic')
+  assert.match(run.history[3].output, /3 verified/)
+  assert.match(run.history[3].verifiedArtifacts[0].sha256, /^[0-9a-f]{64}$/)
+
+  // Local-only privacyLock blocks horizon_fetch deterministically.
+  const lockedDef = { ...def, id: 'locked-horizon', privacyLock: 'local-only' }
+  engine.saveMission('locked-horizon', lockedDef)
+  await assert.rejects(() => engine.runMission('locked-horizon', 'wearable SpO2', hooks), /local-only privacy/i)
 })

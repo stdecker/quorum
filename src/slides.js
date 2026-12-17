@@ -121,17 +121,19 @@ function craftRules(s) {
 function storyboardPrompt(s, { request, material, supplement, figures, template, arc, minutes, current }) {
   const guide = templateGuide(template)
   const arcMd = arc ? readText(arc.file) : ''
+  const isLecture = /lecture|physiology/i.test(arc?.id || '')
+  const isPhysicsFirst = /physiology/i.test(arc?.id || '')
   return {
     roles: guide.roles,
-    prompt: `You are planning a slide deck for a research talk. This is the storyboard stage: headlines, planned content and timing. No speaker notes yet.
+    prompt: `You are planning a slide deck for ${isLecture ? 'a university lecture' : 'a research talk'}. This is the storyboard stage: headlines, planned content and timing. No speaker notes yet.
 Reply with JSON only, matching the schema you were given.
 
 Rules you must follow:
 - Source hierarchy: attached textbooks and course resources are primary and control terminology and course framing; attached lecture notes are secondary. Supplemental web sources below may add context but never override local sources. Cite any web-derived claim with its URL in evidence. If the sources do not support a claim, use a bracketed placeholder rather than memory.
-- No invented content. Every number, n, p value, species, reagent and citation comes from the attached material or supplemental web sources below. So do decisions, earlier meetings, plans, dates, future experiments, problems, open questions and interpretations: if the sources don't state them, write a bracketed placeholder saying what belongs there, such as [Decision from last meeting], [Next experiment and date], [Question for the group] or [n per group]. Never fill a slot with your own idea.
+- No invented content. Every number, n, p value, species, reagent and citation comes from the attached material or supplemental web sources below. So do decisions, earlier meetings, plans, dates, future experiments, problems, open questions and interpretations: if the sources don't state them, write a bracketed placeholder saying what belongs there, such as [Decision from last meeting], [Next experiment and date], [Question for the group] or [n per group]. Never fill a slot with your own idea.${isPhysicsFirst ? '\n- Physics-first, anti-teleological framing: explain every physiological mechanism through physical gradients, 310 K thermal motion, coupled free-energy drops (ΔG < 0), and local physical stimuli. Never use teleological phrasing ("the cell wants", "ions try", "the body is designed to").\n- Stylus-ready minimalism: keep figure slides uncluttered (empty or minimal body text) so one unified light-theme anima-pub diagram carries the visual with generous white space for live stylus annotation; full prose belongs in speaker notes.' : ''}
 - Results slides: the body gives the n, the statistical test and the p value for the comparison shown, exactly as written in the material.
 - Results slides: the title is a full-sentence claim taken from the material, at most two lines. Read in order, the results titles should tell the story.
-- "body" holds the slide's text: 2 to 5 short phrases (at most 40 words in all), taken from the material. Every content, figure and backup slide needs a body. When the material doesn't have what a slot needs (for example last meeting's decisions or the questions for the group), write bracketed placeholders saying what goes there, such as [Decision from last meeting] or [Question about sample size]. Use an empty list only for title, section and closing slides.
+- "body" holds the slide's text: ${isPhysicsFirst ? '0 to 3 ultra-short phrases (use an empty list on diagram-led figure slides so the visual and stylus space stay clean)' : '2 to 5 short phrases (at most 40 words in all), taken from the material. Every content, figure and backup slide needs a body'}. When the material doesn't have what a slot needs (for example last meeting's decisions or the questions for the group), write bracketed placeholders saying what goes there, such as [Decision from last meeting] or [Question about sample size]. Use an empty list ${isPhysicsFirst ? 'for title, section, closing, and diagram-led figure slides' : 'only for title, section and closing slides'}.
 - "subtitle": lines under the title on title, section and closing slides (presenter, meeting, date); otherwise an empty list.
 - "evidence" says where each number on the slide comes from (file and section or figure). Use "none" for slides with no data.
 - "figure": use one of the exact paths listed under Figures, only on the slide whose claim that figure shows. Don't reuse a figure for a different claim. If a slide needs a figure that isn't listed, write a short description of it instead (it becomes a placeholder to fill later). Leave it empty when there is no figure.
@@ -169,7 +171,8 @@ ${JSON.stringify({ title: spec.deck.title, slides: spec.slides.map(({ notes, ...
 }
 
 function notesPrompt(spec, material) {
-  return `Write speaker notes for each slide of this talk, as the presenter would say them out loud: short sentences, contractions, plain words, signposting ("So the question was..."). About 130 words per planned minute of each slide.
+  const isPhysicsFirst = /physiology/i.test(spec?.deck?.arc || '')
+  return `Write speaker notes for each slide of this ${isPhysicsFirst ? 'lecture' : 'talk'}, as the presenter would say them out loud: short sentences, contractions, plain words, signposting ("So the question was..."). About ${isPhysicsFirst ? '110 to 130' : '130'} words per planned minute of each slide.${isPhysicsFirst ? '\nUse physics-first, anti-teleological reasoning (no "wants/tries/designed to" framing). On diagram slides, end the notes with a concise "Stylus Prompt: ..." cue naming what to circle, trace, or annotate live.' : ''}
 Use only facts on the slides and in the material. Keep bracketed placeholders as they are; don't fill them in. If an obvious audience question has an answer in the material, add it at the end as "If asked about ...: ...".
 Reply with JSON only: {"notes": [{"id": "<slide id>", "notes": "..."}]} with one entry per slide id.
 

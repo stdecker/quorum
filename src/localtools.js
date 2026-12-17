@@ -49,8 +49,11 @@ function toolDefs({ edit, commands, web, writeDoc, editWord, editWordStructure, 
   if (web) defs.push(
     fn('web_search', 'Search the web. Returns titles, links and snippets. Use plain search terms only, never private data.', { query: { type: 'string' } }, ['query']),
     fn('fetch_url', 'Read a web page (http or https) as text.', { url: { type: 'string' } }, ['url']),
-    fn('search_pubmed', 'Search PubMed for peer-reviewed biomedical literature. Returns verified PMIDs, DOIs, titles, authors, journals, and years.', { query: { type: 'string' }, max_results: { type: 'integer', minimum: 1, maximum: 15 } }, ['query']),
-    fn('search_clinical_trials', 'Search ClinicalTrials.gov API v2 for clinical trials. Returns verified NCT IDs, titles, statuses, phases, sponsors, and enrollment.', { query: { type: 'string' }, max_results: { type: 'integer', minimum: 1, maximum: 15 } }, ['query']),
+    fn('search_pubmed', 'Search PubMed for peer-reviewed biomedical literature with optional publication date filters and abstracts. Returns verified PMIDs, DOIs, titles, authors, journals, dates, and abstracts.', { query: { type: 'string' }, max_results: { type: 'integer', minimum: 1, maximum: 20 }, from_date: { type: 'string', description: 'Optional earliest publication date (YYYY-MM-DD)' }, to_date: { type: 'string', description: 'Optional latest publication date (YYYY-MM-DD)' }, sort: { type: 'string', enum: ['relevance', 'date'], description: 'Sort order (default relevance)' }, include_abstracts: { type: 'boolean', description: 'Fetch full abstracts via PubMed efetch XML (default true)' } }, ['query']),
+    fn('search_openalex', 'Search OpenAlex across biomedical, physiology, engineering, and wearable-sensor literature with optional date range, citation counts, open-access status, and reconstructed abstracts.', { query: { type: 'string' }, max_results: { type: 'integer', minimum: 1, maximum: 20 }, from_date: { type: 'string', description: 'Optional earliest publication date (YYYY-MM-DD)' }, to_date: { type: 'string', description: 'Optional latest publication date (YYYY-MM-DD)' }, sort: { type: 'string', description: 'OpenAlex sort, e.g. publication_date:desc, cited_by_count:desc, relevance_score:desc' } }, ['query']),
+    fn('search_preprints', 'Search recent bioRxiv and medRxiv preprints within a date window, returning titles, dates, DOIs, categories, and abstracts clearly marked as NOT peer-reviewed.', { query: { type: 'string' }, servers: { type: 'array', items: { type: 'string', enum: ['biorxiv', 'medrxiv'] }, description: 'Default ["biorxiv", "medrxiv"]' }, from_date: { type: 'string', description: 'Start date (YYYY-MM-DD)' }, to_date: { type: 'string', description: 'End date (YYYY-MM-DD)' }, max_results: { type: 'integer', minimum: 1, maximum: 20 } }, ['query']),
+    fn('search_clinical_trials', 'Search ClinicalTrials.gov API v2 for clinical trials with optional date-range filters and outcome summaries. Returns verified NCT IDs, titles, statuses, phases, sponsors, enrollment, results flags, and summaries.', { query: { type: 'string' }, max_results: { type: 'integer', minimum: 1, maximum: 20 }, from_date: { type: 'string', description: 'Optional earliest date (YYYY-MM-DD)' }, to_date: { type: 'string', description: 'Optional latest date (YYYY-MM-DD)' }, date_field: { type: 'string', enum: ['LastUpdatePostDate', 'StartDate', 'ResultsFirstPostDate', 'StudyFirstPostDate'], description: 'Date field to filter on (default LastUpdatePostDate)' }, include_details: { type: 'boolean', description: 'Include brief summary, interventions, and primary outcomes (default true)' } }, ['query']),
+    fn('search_research_horizon', 'Run a deterministic multi-source timeline scan across PubMed (with abstracts), OpenAlex, bioRxiv/medRxiv preprints, and ClinicalTrials.gov for a topic and timeframe (e.g. "7d", "30d", "90d", "6m", "1y", or YYYY-MM-DD..YYYY-MM-DD). Deduplicates by DOI/title and separates peer-reviewed papers, preprints, and trials.', { topic: { type: 'string' }, timeframe: { type: 'string', description: 'Lookback window such as "7d", "30d", "90d", "6m", "1y", or "YYYY-MM-DD..YYYY-MM-DD" (default "30d")' }, from_date: { type: 'string', description: 'Optional explicit start date (YYYY-MM-DD)' }, to_date: { type: 'string', description: 'Optional explicit end date (YYYY-MM-DD)' }, sources: { type: 'array', items: { type: 'string', enum: ['pubmed', 'openalex', 'biorxiv', 'medrxiv', 'clinicaltrials'] }, description: 'Default all five sources' }, max_per_source: { type: 'integer', minimum: 1, maximum: 15, description: 'Default 8' } }, ['topic']),
     fn('verify_citations', 'Deterministically verify DOIs, PMIDs, and NCT trial IDs mentioned in text against Crossref, PubMed, and ClinicalTrials.gov. Reports verified, mismatched, retracted, or not-found references and generates BibTeX.', { text: { type: 'string' } }, ['text']),
     fn('github', 'Read from GitHub (repositories, files, issues, pull requests, releases, code search), including the user\'s private repositories. Give the GitHub REST API path, for example "/repos/OWNER/REPO", "/repos/OWNER/REPO/contents/PATH", "/repos/OWNER/REPO/readme", "/repos/OWNER/REPO/issues", "/users/NAME/repos", "/user/repos", "/search/repositories?q=TERMS". Read-only.', { path: { type: 'string' } }, ['path']),
     fn('zenodo_search', 'Search Zenodo for datasets, software and papers. Returns titles, DOIs, record ids and file links.', { query: { type: 'string' } }, ['query']),
@@ -63,7 +66,7 @@ function toolDefs({ edit, commands, web, writeDoc, editWord, editWordStructure, 
 }
 
 // root: the chat's folder. level: { full, commands[] }. readDoc(file): text of PDF/Word/other docs.
-function makeTools({ root, extraRoots = [], level, readDoc, writeDoc, editWord, editWordStructure, runScience, templateLibrary = null, allowedTemplateIds = null, localLibrary = null, skillReader, skillId, skillReaders = [], onFile, onActivity, signal, web = false, readChars = MAX_READ }) {
+function makeTools({ root, extraRoots = [], level, readDoc, writeDoc, editWord, editWordStructure, runScience, templateLibrary = null, allowedTemplateIds = null, localLibrary = null, skillReader, skillId, skillReaders = [], onFile, onActivity, signal, web = false, privacyPolicy = null, readChars = MAX_READ }) {
   const executionLedger = createExecutionLedger()
   root = path.resolve(root)
   const roots = [root, ...extraRoots.map(r => path.resolve(r))]
@@ -372,18 +375,34 @@ function makeTools({ root, extraRoots = [], level, readDoc, writeDoc, editWord, 
       const res = await localLibrary.search(String(query || ''), { topK: Math.max(1, Math.min(12, Number(top_k) || 5)) })
       return formatLibraryResultsForPrompt(res).slice(0, READ)
     },
-    async search_pubmed({ query, max_results = 6 }) {
-      const items = await Citations.searchPubMed(query, { maxResults: max_results })
+    async search_pubmed({ query, max_results = 6, from_date = null, to_date = null, sort = 'relevance', include_abstracts = true }) {
+      const items = await Citations.searchPubMed(query, { maxResults: max_results, fromDate: from_date, toDate: to_date, sort, includeAbstracts: include_abstracts !== false, privacyPolicy, signal })
       if (!items.length) return 'No PubMed articles found.'
-      return items.map((r, i) => `${i + 1}. ${r.title} (${r.year || 'n.d.'}) — ${r.authors.slice(0, 3).join(', ')}${r.authors.length > 3 ? ' et al.' : ''}. ${r.journal}. PMID: ${r.pmid}${r.doi ? ` | DOI: ${r.doi}` : ''}\n   ${r.url}`).join('\n')
+      return items.map((r, i) => `${i + 1}. ${r.title} (${r.pubDate || r.year || 'n.d.'}) — ${r.authors.slice(0, 3).join(', ')}${r.authors.length > 3 ? ' et al.' : ''}. ${r.journal}. PMID: ${r.pmid}${r.doi ? ` | DOI: ${r.doi}` : ''}\n   ${r.url}${r.abstract ? `\n   Abstract: ${r.abstract.slice(0, 600)}${r.abstract.length > 600 ? '…' : ''}` : ''}`).join('\n').slice(0, READ)
     },
-    async search_clinical_trials({ query, max_results = 6 }) {
-      const items = await Citations.searchClinicalTrials(query, { maxResults: max_results })
+    async search_openalex({ query, max_results = 8, from_date = null, to_date = null, sort = 'relevance_score:desc' }) {
+      const items = await Citations.searchOpenAlex(query, { maxResults: max_results, fromDate: from_date, toDate: to_date, sort, privacyPolicy, signal })
+      if (!items.length) return 'No OpenAlex works found.'
+      return items.map((r, i) => `${i + 1}. ${r.title} (${r.pubDate || r.year || 'n.d.'}${r.peerReviewed === false ? ' · PREPRINT' : ''}) — ${r.authors.slice(0, 3).join(', ')}${r.authors.length > 3 ? ' et al.' : ''}. ${r.journal || 'Unknown venue'}. Cited: ${r.citedByCount}${r.doi ? ` | DOI: ${r.doi}` : ''}\n   ${r.url}${r.abstract ? `\n   Abstract: ${r.abstract.slice(0, 600)}${r.abstract.length > 600 ? '…' : ''}` : ''}`).join('\n').slice(0, READ)
+    },
+    async search_preprints({ query, servers = ['biorxiv', 'medrxiv'], from_date = null, to_date = null, max_results = 8 }) {
+      const res = await Citations.searchPreprints(query, { servers, fromDate: from_date, toDate: to_date, maxResults: max_results, privacyPolicy, signal })
+      if (!res.items.length) return `No matching bioRxiv/medRxiv preprints found (${res.scannedRange?.fromDate || ''}..${res.scannedRange?.toDate || ''}).`
+      const head = `Preprints (NOT peer-reviewed · scanned ${res.scannedRange.fromDate}..${res.scannedRange.toDate}${res.scannedRange.windowCapped ? ' [recent window capped]' : ''}):\n`
+      return (head + res.items.map((r, i) => `${i + 1}. [PREPRINT · ${r.source}] ${r.title} (${r.pubDate || r.year || 'n.d.'}) — ${r.authors.slice(0, 3).join(', ')}${r.authors.length > 3 ? ' et al.' : ''}.${r.category ? ` [${r.category}]` : ''}${r.doi ? ` DOI: ${r.doi}` : ''}\n   ${r.url}${r.abstract ? `\n   Abstract: ${r.abstract.slice(0, 600)}${r.abstract.length > 600 ? '…' : ''}` : ''}`).join('\n')).slice(0, READ)
+    },
+    async search_clinical_trials({ query, max_results = 6, from_date = null, to_date = null, date_field = 'LastUpdatePostDate', include_details = true }) {
+      const items = await Citations.searchClinicalTrials(query, { maxResults: max_results, fromDate: from_date, toDate: to_date, dateField: date_field, includeDetails: include_details !== false, privacyPolicy, signal })
       if (!items.length) return 'No ClinicalTrials.gov studies found.'
-      return items.map((r, i) => `${i + 1}. ${r.nctId}: ${r.title} [${r.status || 'Unknown'}${r.phases?.length ? ` · ${r.phases.join('/')}` : ''}] — Sponsor: ${r.sponsor || 'N/A'}${r.enrollment != null ? ` (n=${r.enrollment})` : ''}\n   ${r.url}`).join('\n')
+      return items.map((r, i) => `${i + 1}. ${r.nctId}: ${r.title} [${r.status || 'Unknown'}${r.phases?.length ? ` · ${r.phases.join('/')}` : ''}${r.hasResults ? ' · RESULTS POSTED' : ''}] — Sponsor: ${r.sponsor || 'N/A'}${r.enrollment != null ? ` (n=${r.enrollment})` : ''}${r.lastUpdateDate ? ` · updated ${r.lastUpdateDate}` : ''}\n   ${r.url}${r.briefSummary ? `\n   Summary: ${r.briefSummary.slice(0, 450)}${r.briefSummary.length > 450 ? '…' : ''}` : ''}`).join('\n').slice(0, READ)
+    },
+    async search_research_horizon({ topic, timeframe = '30d', from_date = null, to_date = null, sources = ['pubmed', 'openalex', 'biorxiv', 'medrxiv', 'clinicaltrials'], max_per_source = 8 }) {
+      onActivity?.(`Scanning research horizon for "${topic}" (${timeframe || `${from_date}..${to_date}`})`)
+      const horizon = await Citations.searchResearchHorizon({ topic, timeframe, fromDate: from_date, toDate: to_date, sources, maxPerSource: max_per_source, privacyPolicy, signal })
+      return Citations.formatHorizonCorpusForPrompt(horizon, { maxChars: READ })
     },
     async verify_citations({ text }) {
-      const audit = await Citations.verifyCitationsInText(text)
+      const audit = await Citations.verifyCitationsInText(text, { privacyPolicy })
       return JSON.stringify(audit, null, 2).slice(0, READ)
     },
     async read_skill_resource({ skill, path: rel }) {
@@ -448,7 +467,7 @@ function makeTools({ root, extraRoots = [], level, readDoc, writeDoc, editWord, 
     list_files: `Listed ${a.path || '.'}`, read_file: `Read ${a.path}`, search_files: `Searched for "${a.pattern}"`,
     web_search: `Searched the web for "${a.query}"`, fetch_url: `Read ${a.url}`, github: `Read GitHub ${a.path}`,
     zenodo_search: `Searched Zenodo for "${a.query}"`, git_clone: `Cloned ${a.url}`, git_pull: `Pulled ${a.path}`, download_file: `Downloaded ${a.url}`,
-    write_file: `Wrote ${a.path}`, edit_file: `Edited ${a.path}`, edit_word_document: `Edited Word document ${a.path}`, redline_word_document: `Redlined Word document ${a.path}`, comment_word_document: `Commented on Word document ${a.path}`, edit_word_structure: `Updated Word document structure ${a.path}`, create_word_document: `Created Word document ${a.path}`, list_templates: 'Listed document templates', populate_template: `Populated template into ${a.path}`, run_scientific_script: `Ran scientific script ${a.path}`, read_skill_resource: `Read skill resource ${a.path}`, search_library: `Searched local library for "${a.query}"`, search_pubmed: `Searched PubMed for "${a.query}"`, search_clinical_trials: `Searched ClinicalTrials.gov for "${a.query}"`, verify_citations: 'Verified citations via PubMed/Crossref/ClinicalTrials.gov', run_command: `Ran ${String(a.command).slice(0, 80)}`,
+    write_file: `Wrote ${a.path}`, edit_file: `Edited ${a.path}`, edit_word_document: `Edited Word document ${a.path}`, redline_word_document: `Redlined Word document ${a.path}`, comment_word_document: `Commented on Word document ${a.path}`, edit_word_structure: `Updated Word document structure ${a.path}`, create_word_document: `Created Word document ${a.path}`, list_templates: 'Listed document templates', populate_template: `Populated template into ${a.path}`, run_scientific_script: `Ran scientific script ${a.path}`, read_skill_resource: `Read skill resource ${a.path}`, search_library: `Searched local library for "${a.query}"`, search_pubmed: `Searched PubMed for "${a.query}"`, search_openalex: `Searched OpenAlex for "${a.query}"`, search_preprints: `Searched bioRxiv/medRxiv for "${a.query}"`, search_clinical_trials: `Searched ClinicalTrials.gov for "${a.query}"`, search_research_horizon: `Scanned research horizon for "${a.topic}" (${a.timeframe || '30d'})`, verify_citations: 'Verified citations via PubMed/Crossref/ClinicalTrials.gov', run_command: `Ran ${String(a.command).slice(0, 80)}`,
   }[name] || name)
   return {
     defs: toolDefs({ edit: true, commands, web, writeDoc, editWord, editWordStructure, runScience, templateLibrary, localLibrary, skillReader, skillId, skillReaders: readers }),

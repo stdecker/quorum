@@ -5,20 +5,16 @@ const fs = require('node:fs')
 const os = require('node:os')
 const { execFile } = require('node:child_process')
 const B = require('./backends')
-const { cooldown, classifyBackendError, fallbackTitle, shouldDisableHardwareAcceleration, normalizeWindowBounds } = require('./runtime')
+const { shouldDisableHardwareAcceleration, normalizeWindowBounds } = require('./runtime')
 const { createWord } = require('./word')
-const { editDocx, editDocxStructure, applyDocxRedlines, addDocxComments } = require('./docx_edit')
+const { editDocx, editDocxStructure } = require('./docx_edit')
 const { SkillManager, suggestSkills, stageSkillWorkspace } = require('./skills')
-const { modelCapabilities, scriptRuntimes, installedRuntimes } = require('./capabilities')
-const { agentForSkill, getAgent, AgentRegistry, buildAgentSystemPrompt, validateAgentOutput } = require('./agents')
-const { VALID_PRIVACY_POLICIES, effectivePrivacyPolicy, enforcePrivacyPolicy, estimateTokens, ResourceBudget, mergeBudgets, accumulateUsage, selectReviewer, shouldIndependentlyReview } = require('./orchestration')
-const { runScientificScript, discoverScientificEnvironment, createProjectVenv, resolvePythonExecutable } = require('./scientific')
+const { modelCapabilities, installedRuntimes } = require('./capabilities')
+const { agentForSkill, AgentRegistry, buildAgentSystemPrompt } = require('./agents')
+const { VALID_PRIVACY_POLICIES, effectivePrivacyPolicy, enforcePrivacyPolicy, estimateTokens, ResourceBudget, mergeBudgets, accumulateUsage } = require('./orchestration')
+const { runScientificScript } = require('./scientific')
 const { TemplateLibrary } = require('./templates')
-const { seedBuiltinWorkflows } = require('./workflows')
-const Teaching = require('./teaching')
-const Workbench = require('./workbench')
 const { LocalLibrary } = require('./rag')
-const Citations = require('./citations')
 const Notes = require('./notes')
 const { completedChatStatus: resolveCompletedChatStatus, recoverInterruptedChat: markInterruptedChat, ConversationTaskRegistry } = require('./conversation_state')
 const backendCooldowns = new Map()
@@ -31,7 +27,6 @@ let agentRegistry
 const agentsStore = () => agentRegistry ||= new AgentRegistry(USER())
 let localLibrary
 const libraryStore = () => localLibrary ||= new LocalLibrary(path.join(USER(), 'rag'))
-const MissionEngine = require('../missions/mission_engine')
 
 // Test mode (QUORUM_TEST=<folder>): throwaway data folder; QUORUM_SCRIPT=<file.js> drives the window, then quits.
 const TEST = process.env.QUORUM_TEST
@@ -524,7 +519,7 @@ async function runSlot(chat, slot, info, upto, signal, { useSession, feedback = 
     const runScience = usesFolder(info, eff) && canRunScience ? args => runScientificScript({ ...args, workspaceRoot: main, projectVenv: eff.pythonVenv, python: getSettings().pythonPath || 'python', signal, onActivity }) : null
     const allowWeb = webOK(chat)
     const tools = usesFolder(info, eff) ? T.makeTools({ root: main, extraRoots: [...others, ...skillDirs], level: permission, readDoc: extractText, writeDoc: createWord, editWord: editDocx, editWordStructure: editDocxStructure, runScience, templateLibrary: templatesStore(), allowedTemplateIds: eff.project?.templates || null, localLibrary: libraryStore(), onActivity,
-      skillReaders, onFile, signal, web: allowWeb, readChars: Math.round((info.ctx || 8192) * 0.8) }) : null
+      skillReaders, onFile, signal, web: allowWeb, privacyPolicy: eff.privacyPolicy, readChars: Math.round((info.ctx || 8192) * 0.8) }) : null
     const canRun = tools?.defs.some(d => d.function.name === 'run_command')
     const folderNote = tools && [
       `Your working folder is ${main}${projects.length ? ' (the project the user pointed you to; it has the source code)' : ''}. Relative paths mean files there.${others.length ? ` You can also use ${others.join(', ')} with full paths.` : ''}`,
@@ -540,11 +535,11 @@ async function runSlot(chat, slot, info, upto, signal, { useSession, feedback = 
     const system = [eff.instructions, activeFileNote, folderNote, ...skillInstructions, skillWorkspaceNote].filter(Boolean).join('\n\n')
     const turns = historyTurns(chat, upto, { vision: info.vision })
     if (feedback) turns.push({ role: 'assistant', content: feedback.text }, { role: 'user', content: `A check found a problem with that answer: ${feedback.problem} Do it properly now${tools ? ', using your tools (they work on the user\'s files)' : ''}, then give the full answer.` })
-    return B.runOllama({ model: info.model, turns, system, ctx: info.ctx, think: info.think, tools, onText, onActivity, signal })
+    return B.runOllama({ model: info.model, turns, system, ctx: info.ctx, think: info.think, tools, onText, onActivity, onAlive: onProgress || undefined, signal })
   }
   if (info.kind === 'claude') {
     const r = await B.runClaude({ model: info.model, prompt: claudePrompt(chat, upto, { useSession }), sessionId: useSession ? chat.claudeSessionId : null,
-      cwd: eff.cwd, extraDirs: [...typedDirsFor(chat, upto), ...(activeFileDir ? [activeFileDir] : []), ...skillDirs], level: permission, connectors: getSettings().connectors, system: [eff.instructions, activeFileNote, ...skillInstructions, skillWorkspaceNote].filter(Boolean).join('\n\n'), onText, onActivity, onFile, signal })
+      cwd: eff.cwd, extraDirs: [...typedDirsFor(chat, upto), ...(activeFileDir ? [activeFileDir] : []), ...skillDirs], level: permission, connectors: getSettings().connectors, system: [eff.instructions, activeFileNote, ...skillInstructions, skillWorkspaceNote].filter(Boolean).join('\n\n'), onText, onActivity, onFile, onAlive: onProgress, signal })
     if (useSession && r.sessionId) { chat.claudeSessionId = r.sessionId; chat.claudeSyncedCount = upto + 1 }
     return r
   }
@@ -552,12 +547,13 @@ async function runSlot(chat, slot, info, upto, signal, { useSession, feedback = 
   if (selectedSkills.length) turns[turns.length - 1].content = `Use the ${selectedSkills.map(s => s.name).join(', ')} skill workflow.\n\n${turns.at(-1).content}`
   return B.runCli({ kind: info.kind, turns, system: [eff.instructions, activeFileNote, ...skillInstructions, skillWorkspaceNote].filter(Boolean).join('\n\n'), images: info.kind === 'codex' ? images.map(f => f.path) : [],
     ...(usesFolder(info, eff) ? { folder: eff.cwd, extraDirs: [...typedDirsFor(chat, upto), ...(activeFileDir ? [activeFileDir] : []), ...skillDirs], level: permission } : {}),
-    onText, signal, userData: USER() })
+    onText, onAlive: onProgress, signal, userData: USER() })
   } finally { for (const stage of skillStages) stage.cleanup() }
 }
 
 function finishSlot(slot, r, started) {
   slot.text = r.text || (r.aborted ? '' : '(empty answer)')
+  if (r.truncated) slot.text += '\n\n*(Cut off here: this model\'s context is full. Raise it in Settings > Local models, or ask for the rest.)*'
   if (r.cost) slot.cost = r.cost
   if (r.usage) slot.usage = r.usage
   slot.resourceConsumption = { usage: r.usage || null, usageSource: r.usage?.providerReported ? 'provider-reported' : 'unavailable', estimatedSkillContextTokens: (slot.skillRuns || []).reduce((sum, s) => sum + (s.estimatedContextTokens || 0), 0) }
@@ -573,10 +569,18 @@ function saveRun(chat) {
 }
 const slot = (modelId, extra = {}) => ({ id: msgId(), role: 'assistant', text: '', modelId, activity: [], outputs: [], at: Date.now(), pending: true, ...extra })
 
-async function sendMessage({ chatId, text, files, modelId, quorum, skill, deck, activeFile }) {
+// replaceFrom: id of an earlier user message this one replaces, with everything after it (edited or resumed).
+// Nothing is saved until the new message is ready to go, so a failure leaves the chat as it was.
+async function sendMessage({ chatId, text, files, modelId, quorum, skill, deck, activeFile, replaceFrom }) {
   const chat = loadChat(chatId)
   if (!chat) throw new Error('Chat not found')
   if (running.has(chatId)) throw new Error('This chat is still answering')
+  if (replaceFrom) {
+    const i = chat.messages.findIndex(m => m.id === replaceFrom && m.role === 'user')
+    if (i < 0) throw new Error('Message not found')
+    chat.messages = chat.messages.slice(0, i)
+    chat.claudeSessionId = null; chat.claudeSyncedCount = 0 // the history changed, so Claude starts a fresh session from it
+  }
   await models()
   const eff = effective(chat)
   if (quorum?.length) {
@@ -630,199 +634,6 @@ async function sendMessage({ chatId, text, files, modelId, quorum, skill, deck, 
     void answer(chat, reply, info, ac)
   }
   return { chatId }
-}
-
-// ---------- slides ----------
-// The model that writes storyboards and notes: Settings > Slides, else the chat's model.
-function deckModelId(fallback) {
-  const ok = id => id && !['missing', 'auto'].includes(modelInfo(id).kind)
-  const want = B.resolveModelId(getSettings().deckModel || '')
-  if (ok(want)) return want
-  const fb = B.resolveModelId(fallback || getSettings().defaultModel)
-  return ok(fb) ? fb : (autoRouterId() || 'claude-sonnet')
-}
-function deckReviewId() {
-  const want = B.resolveModelId(getSettings().deckReviewModel || '')
-  if (want && modelInfo(want).vision) return want
-  return modelCache.find(m => m.kind === 'ollama' && m.vision && !m.hidden)?.id || 'claude-sonnet'
-}
-const popplerDir = () => { const p = findPdftotext(); return p && path.isAbsolute(p) ? path.dirname(p) : '' }
-
-// Any model, one prompt, text back. Local models get the JSON schema enforced by Ollama.
-async function askModel(modelId, prompt, { schema, images = [], cwd, signal, onText = () => {} } = {}) {
-  const info = modelInfo(modelId)
-  if (info.kind === 'missing') throw new Error(`The model "${modelId}" isn't available. Pick another in Settings > Slides.`)
-  if (info.kind === 'ollama') return B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt, images }], ctx: Math.max(info.ctx || 0, 32768), think: info.think, format: schema, onText, signal })
-  const ask = schema ? `${prompt}\n\nJSON schema to follow:\n${JSON.stringify(schema)}` : prompt
-  if (info.kind === 'claude') return B.runClaude({ model: info.model, prompt: images.length ? `${ask}\n\nImages (look at them with the Read tool):\n${images.join('\n')}` : ask, cwd, level: levelOf('safe'), connectors: [], onText, signal })
-  return B.runCli({ kind: info.kind, turns: [{ role: 'user', content: ask }], images: info.kind === 'codex' ? images : [], onText, signal, userData: USER() })
-}
-
-function relevantExcerpt(text, query, maxChars = 28_000) {
-  const terms = [...new Set(String(query || '').toLowerCase().match(/[a-z0-9]{3,}/g) || [])]
-    .filter(t => !new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'about', 'make', 'build', 'slides', 'lecture', 'create']).has(t))
-  const pages = String(text).split('\f')
-  const ranked = pages.map((body, i) => {
-    const lower = body.toLowerCase()
-    const score = terms.reduce((n, term) => n + Math.min(5, lower.split(term).length - 1), 0)
-    return { i, body: body.trim(), score }
-  }).filter(p => p.body).sort((a, b) => b.score - a.score || a.i - b.i)
-  const selected = []
-  let chars = 0
-  for (const p of ranked) {
-    const body = p.body.slice(0, 3500)
-    const row = `[Page ${p.i + 1}]\n${body}`
-    if (chars + row.length > maxChars) continue
-    selected.push({ i: p.i, row }); chars += row.length
-    if (selected.length >= 10) break
-  }
-  return selected.sort((a, b) => a.i - b.i).map(p => p.row).join('\n\n')
-}
-
-async function deckMaterial(chat, upto, query = '') {
-  // Every document and image the user attached in this chat so far.
-  const users = chat.messages.slice(0, upto + 1).filter(m => m.role === 'user')
-  const docs = users.flatMap(m => (m.files || []).filter(f => !f.image))
-  const figures = [...new Set(users.flatMap(m => (m.files || []).filter(f => f.image).map(f => f.path)))]
-  const material = (await Promise.all(docs.map(async f => {
-    let text = f.text
-    if (text == null && f.path) {
-      try { text = await extractText(f.path) } catch (e) { text = `[Could not extract this source: ${e.message}]` }
-    }
-    if (text == null) text = `(source unavailable: ${f.path})`
-    if (text.length > MAX_FILE_CHARS) text = relevantExcerpt(text, query)
-    return `--- File: ${f.name} ---\n${text}\n--- End of ${f.name} ---`
-  }))).join('\n\n')
-  return { material, figures }
-}
-
-async function runDeck(chat, d, ac, job) {
-  const started = Date.now()
-  try { await job() } catch (e) { if (ac.signal.aborted) { d.stopped = true; if (ac.pauseRequested) d.paused = true } else failSlot(d, e) } finally {
-    if (ac.signal.aborted && ac.pauseRequested) d.paused = true
-    d.pending = false
-    d.seconds = Math.round((Date.now() - started) / 1000)
-    running.delete(chat.id)
-    chat.status = completedChatStatus(chat)
-    saveRun(chat)
-    send('chat:changed', { chatId: chat.id })
-    notifyCompleted()
-  }
-}
-const deckPush = (chat, d) => send('chat:stream', { chatId: chat.id, msgId: d.id, text: d.text, activity: d.activity })
-
-async function planDeck(chat, d, user, prev, signal) {
-  const s = getSettings()
-  if (!S.status(s).skill) throw new Error(`The deck-prep skill wasn't found at ${S.status(s).dir}. Set its folder in Settings > Slides.`)
-  const o = d.opts
-  const arc = S.listArcs(s).find(a => a.id === o.arc) || null
-  const tpl = S.listTemplates().find(t => t.slug === o.template)
-  if (!tpl) throw new Error('Pick a slide template first (the Slides bar above the message box), or add one from a .pptx or .potx file.')
-  const { material, figures } = await deckMaterial(chat, chat.messages.indexOf(user), user.text)
-  let supplement = ''
-  if (o.webEnrichment && webOK(chat)) {
-    const tools = T.makeTools({ root: effective(chat).cwd, level: levelOf(effective(chat).permission), readDoc: extractText, web: true, signal })
-    const results = await tools.call('web_search', { query: user.text.replace(/[\r\n]+/g, ' ').slice(0, 240) })
-    const urls = [...new Set(results.match(/https?:\/\/[^\s)<>]+/g) || [])].slice(0, 3)
-    const pages = []
-    for (const url of urls) {
-      if (signal.aborted) break
-      const text = await tools.call('fetch_url', { url })
-      if (!/^Error:/.test(text)) pages.push(`Source URL: ${url}\n${text.slice(0, 7000)}`)
-    }
-    if (pages.length) supplement = pages.join('\n\n---\n\n')
-  }
-  const { prompt, roles } = S.storyboardPrompt(s, { request: user.text, material, supplement, figures, template: o.template, arc, minutes: +o.minutes || 12, current: prev?.spec ? { title: prev.spec.deck.title, slides: prev.spec.slides.map(({ notes, ...x }) => x) } : null })
-  d.activity.push(`${prev ? 'Revising' : 'Writing'} the storyboard with ${modelInfo(d.modelId).label}`); deckPush(chat, d)
-  let chars = 0
-  const r = await askModel(d.modelId, prompt, { schema: S.schema(roles), cwd: effective(chat).cwd, signal, onText: t => { if (t.length - chars > 400) { chars = t.length; d.activity[d.activity.length - 1] = `Writing the storyboard (${Math.round(t.length / 1000)}k characters)`; deckPush(chat, d) } } })
-  if (r.aborted) { d.stopped = true; return }
-  if (r.cost) d.cost = r.cost
-  let spec = S.toSpec(S.parseJson(r.text), { template: o.template, arc, minutes: +o.minutes || 12, figures, previous: prev?.spec })
-  const total = () => spec.slides.reduce((a, x) => a + (x.minutes || 0), 0)
-  if (total() > spec.deck.minutes * 1.1) {
-    d.activity.push(`Planned ${+total().toFixed(1)} min for a ${spec.deck.minutes}-min talk; fitting it to time`); deckPush(chat, d)
-    const t = await askModel(d.modelId, S.timingPrompt(spec, spec.deck.minutes), { schema: S.schema(roles), cwd: effective(chat).cwd, signal })
-    if (t.aborted) { d.stopped = true; return }
-    try { spec = S.toSpec(S.parseJson(t.text), { template: o.template, arc, minutes: spec.deck.minutes, figures, previous: spec }) } catch {}
-  }
-  const dir = o.dir || path.join(effective(chat).cwd, 'Slides', `${S.slugify(spec.deck.title)}-${new Date().toISOString().slice(0, 10)}`)
-  fs.mkdirSync(dir, { recursive: true })
-  fs.writeFileSync(path.join(dir, 'deck.yaml'), JSON.stringify(spec, null, 2), 'utf8')
-  d.opts = { ...o, dir }
-  d.spec = spec
-  d.text = S.storyboardTable(spec, { templateName: tpl.name, arcId: arc?.id })
-  d.outputs = [path.join(dir, 'deck.yaml')]
-}
-
-// After approval: notes, then deck-prep builds and renders.
-async function buildDeck({ chatId, msgId: id }) {
-  const chat = loadChat(chatId)
-  if (!chat) throw new Error('Chat not found')
-  if (running.has(chatId)) throw new Error('This chat is still answering')
-  await models()
-  const d = chat.messages.find(m => m.id === id && m.role === 'deck')
-  if (!d?.opts?.dir) throw new Error('That storyboard could not be found')
-  // deck.yaml on disk wins, so edits made by hand are kept.
-  try { d.spec = await S.readSpec(getSettings(), path.join(d.opts.dir, 'deck.yaml')) } catch (e) { throw new Error(`deck.yaml could not be read: ${e.message}`) }
-  Object.assign(d, { pending: true, failed: false, error: undefined, stopped: false, stage: 'building', activity: [] })
-  chat.status = 'working'
-  const ac = running.start(chatId)
-  saveChat(chat); send('chat:changed', { chatId })
-  const storyboard = d.text
-  void runDeck(chat, d, ac, async () => {
-    const s = getSettings()
-    const user = [...chat.messages.slice(0, chat.messages.indexOf(d))].reverse().find(m => m.role === 'user')
-    const { material } = await deckMaterial(chat, chat.messages.indexOf(user), user.text)
-    const need = d.spec.slides.filter(sl => !sl.notes)
-    if (need.length) {
-      d.activity.push(`Writing speaker notes with ${modelInfo(d.modelId).label}`); deckPush(chat, d)
-      const r = await askModel(d.modelId, S.notesPrompt({ slides: need }, material), {
-        schema: { type: 'object', required: ['notes'], properties: { notes: { type: 'array', items: { type: 'object', required: ['id', 'notes'], properties: { id: { type: 'string' }, notes: { type: 'string' } } } } } },
-        cwd: effective(chat).cwd, signal: ac.signal })
-      if (r.aborted) { d.stopped = true; return }
-      if (r.cost) d.cost = (d.cost || 0) + r.cost
-      for (const n of S.parseJson(r.text).notes || []) { const sl = d.spec.slides.find(x => x.id === n.id); if (sl && n.notes) sl.notes = n.notes.trim() }
-    }
-    const out = await S.buildAndRender(s, d.opts.dir, d.spec, { envPath: popplerDir(), signal: ac.signal, onActivity: a => { d.activity.push(a); deckPush(chat, d) } })
-    d.stage = 'built'
-    d.thumbs = out.thumbs
-    d.outputs = out.files
-    d.check = out.check
-    d.text = `${S.buildSummary(d.spec, d.opts.dir, out.check, out.build)}\n\n<details><summary>Storyboard</summary>\n\n${storyboard.replace(/^\*\*Storyboard[^\n]*\n\n/, '').replace(/\n\nCheck the order[\s\S]*$/, '')}\n\n</details>`
-  })
-  return true
-}
-
-// A local vision model looks at the slide images and lists problems only.
-async function reviewDeck({ chatId, msgId: id }) {
-  const chat = loadChat(chatId)
-  if (!chat) throw new Error('Chat not found')
-  if (running.has(chatId)) throw new Error('This chat is still answering')
-  await models()
-  const d = chat.messages.find(m => m.id === id && m.role === 'deck')
-  if (!d?.thumbs?.length) throw new Error('Build the deck first')
-  const rev = slot(deckReviewId(), { role: 'check', checks: d.id })
-  chat.messages.splice(chat.messages.indexOf(d) + 1, 0, rev)
-  chat.status = 'working'
-  const ac = running.start(chatId)
-  saveChat(chat); send('chat:changed', { chatId })
-  const started = Date.now()
-  try {
-    const titles = d.spec.slides.map((sl, i) => `${i + 1}. ${sl.title}`).join('\n')
-    const prompt = `These are the slides of a research talk, in order (one image per slide). Look at each image and report only visible problems: text that overflows its box or runs into other text, text too small to read from the back of a room, crowded slides, figures that are unreadable or cut off, low contrast, and yellow-highlighted [placeholders] still to fill. Name the slide number for each problem. Don't comment on wording or style. If there are no problems, reply only "Looks good."\n\nSlide titles:\n${titles}`
-    const r = await askModel(rev.modelId, prompt, { images: d.thumbs.slice(0, 30), cwd: effective(chat).cwd, signal: ac.signal,
-      onText: t => { rev.text = t; send('chat:stream', { chatId, msgId: rev.id, text: t, activity: [] }) } })
-    finishSlot(rev, r, started)
-  } catch (e) { failSlot(rev, e) } finally {
-    rev.pending = false
-    rev.seconds = Math.round((Date.now() - started) / 1000)
-    running.delete(chatId)
-    saveRun(chat)
-    send('chat:changed', { chatId })
-    notifyCompleted()
-  }
-  return true
 }
 
 async function answer(chat, reply, info, ac, { useSession = true } = {}) {
@@ -900,474 +711,6 @@ async function answerQuorum(chat, q, ac) {
     send('chat:changed', { chatId: chat.id })
     notifyCompleted()
     void retitle(chat.id)
-  }
-}
-
-// ---------- auto mode ----------
-const approvals = new Map() // answer id -> resolve(choice)
-function autoRouterId() {
-  const want = B.resolveModelId(getSettings().autoRouter || '')
-  const ok = m => m && m.kind === 'ollama' && !m.embedding
-  if (ok(modelInfo(want))) return want
-  const locals = modelCache.filter(m => ok(m) && !m.hidden)
-  return (locals.find(m => A.strength(m) >= 2) || locals[0])?.id || null
-}
-// Prefer the smallest available local model for tiny helper tasks (like chat titles) to avoid VRAM swaps.
-function fastLocalModelId() {
-  const locals = modelCache.filter(m => m && m.kind === 'ollama' && !m.embedding && !m.hidden)
-  if (!locals.length) return autoRouterId()
-  locals.sort((a, b) => (Number(a.size) || Number.MAX_SAFE_INTEGER) - (Number(b.size) || Number.MAX_SAFE_INTEGER))
-  return locals[0].id
-}
-function isObviousSimplePrompt(chat, question, selectedSkills) {
-  const text = String(question?.text || '').trim()
-  if (!text || text.length > 180) return false
-  if ((question?.files || []).length || selectedSkills.length) return false
-  if (chat.messages.filter(m => m.role === 'user').length > 1) return false
-  if (/\b(code|script|python|rscript|debug|fix|edit|file|folder|csv|docx|pptx|pdf|protocol|irb|consent|statistic|power|simulate|manuscript|grant|review|search|web|github|latest|current|202\d)\b/i.test(text)) return false
-  return true
-}
-function questionOf(chat, reply) {
-  const i = chat.messages.indexOf(reply)
-  return { upto: i, question: chat.messages[i - 1] }
-}
-// The ordered models Auto may use for this question, and where to start.
-async function routeFor(chat, question, signal, onStep, budget = null) {
-  const s = getSettings()
-  const eff = effective(chat)
-  const selectedSkills = skillRunsFor(question, null, eff.project)
-  const scriptSkill = asksToRunSkillScripts(question) ? selectedSkills.find(skillHasScripts) : null
-  const need = A.needsOf(question, MAX_FILE_CHARS, name => !!scriptSkill || skillHasScripts(activeSkills(eff.project).find(x => x.id === name || x.name === name || x.dir === name)))
-  const why = []
-  const permission = levelOf(eff.permission)
-  need.toolOK = m => usesFolder(m, eff)
-  if (scriptSkill) {
-    need.tools = true
-    need.toolOK = m => modelCapabilities(m, { folderAccess: usesFolder(m, eff), permission, skill: scriptSkill, availableRuntimes: installedRuntimes() }).canRunSkillScripts
-    const runtimes = scriptRuntimes(scriptSkill)
-    why.push(`${scriptSkill.name} needs its ${runtimes.join(' and ')} script runtime; selecting the lowest-cost provider allowed to run it`)
-  }
-  else if (A.pointsAtLocalFiles(question)) { need.tools = true; why.push('it refers to files in the chat\'s folder that aren\'t attached') }
-  else if (A.typedDirs([question.text]).length) { need.tools = true; why.push('it points to a folder or file on this computer') }
-  else {
-    // A short follow-up to an answer that worked with files carries on that work.
-    const qi = chat.messages.indexOf(question)
-    const answers = chat.messages.slice(0, qi).filter(m => m.role === 'assistant')
-    const filesBefore = answers.slice(-3).some(workedWithFiles) || typedDirsFor(chat, qi).length > 0
-    const short = question.text.length < 120 && workedWithFiles(answers.at(-1))
-    if (filesBefore && (short || A.FOLLOW_ON.test(question.text.trim()))) { need.tools = true; why.push('it continues earlier work with files') }
-  }
-  if (need.long) why.push('an attached file is too long for the local models')
-  if (need.images) why.push('it has images, so only models that read images')
-  let level = 'moderate', code = false
-  const router = autoRouterId()
-  const fast = A.fastRoute(question, { activeFile: question.activeFile, selectedSkills, hasHistory: chat.messages.filter(m => m.role === 'user').length > 1 })
-  if (fast) {
-    level = fast.level
-    code = !!fast.code
-    if (fast.edits) need.edits = true
-    if (fast.web) need.web = true
-    if (fast.tools) need.tools = true
-    why.unshift(fast.why)
-  } else if (!need.tools && router) {
-    onStep(`Choosing a model with ${modelInfo(router).label}`)
-    const files = (question.files || []).map(f => `${f.name}${f.image ? ' (image)' : f.chars ? ` (${f.chars.toLocaleString()} characters)` : ''}`).join(', ')
-    try {
-      const info = modelInfo(router)
-      const routePrompt = A.routePrompt(question, files, chat.messages.indexOf(question) > 0, recentContext(chat, chat.messages.indexOf(question) + 1))
-      const inputTokens = Math.ceil(routePrompt.length / 4)
-      const permit = budget?.canStart({ modelId: info.id, inputTokens, outputTokens: 128 })
-      if (permit && !permit.allowed) throw Object.assign(new Error(permit.reason), { budgetBlocked: true })
-      const routeStarted = Date.now()
-      const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: routePrompt }], ctx: 4096, keepAlive: '2m', format: A.ROUTE_SCHEMA, onText: () => {}, signal })
-      budget?.record({ modelId: info.id, inputTokens, outputTokens: 128, usage: r.usage, elapsedMs: Date.now() - routeStarted })
-      const v = JSON.parse(r.text.trim().replace(/^```(?:json)?|```$/g, ''))
-      if (A.MIN[v.level]) level = v.level
-      code = !!v.code
-      if (v.edits) need.edits = true
-      if (v.web) need.web = true
-      if (v.tools || v.edits || v.web) { need.tools = true; why.unshift(v.why ? `${v.why}; needs to work with files` : 'needs to work with files') }
-      else if (v.why) why.unshift(`${v.why} (${level})`)
-    } catch (e) { if (signal.aborted) throw e; why.push(e.budgetBlocked ? e.message : 'the router model didn\'t answer, so starting at a strong local model') }
-  }
-  let ids = [...s.autoLadder]
-  const codeId = B.resolveModelId(s.autoCodeModel || '')
-  if (code && modelInfo(codeId).kind === 'ollama' && !ids.includes(codeId)) {
-    const at = ids.findIndex(id => A.strength(modelInfo(id)) >= 2)
-    ids.splice(at < 0 ? ids.length : at, 0, codeId)
-  }
-  // Edits: ChatGPT only reads at levels without commands, so it can't make changes there.
-  const lvl = levelOf(eff.permission)
-  const canEdit = m => !(m.kind === 'codex' && !lvl.full && !lvl.commands?.length)
-  const baseOK = need.toolOK
-  need.toolOK = m => baseOK(m) && (!need.edits || canEdit(m)) && (!need.web || m.kind !== 'ollama' || webOK(chat))
-  let list = ids.map(modelInfo).filter(m => A.eligible(m, need) && enforcePrivacyPolicy({ project: eff.project, settings: s, modelInfo: m }).allowed)
-  if (need.tools && !list.length && !need.scriptSkill && eff.privacyPolicy !== 'local-only') list = [modelInfo('claude-sonnet')]
-  if (need.scriptSkill && !list.length) throw new Error(`No enabled provider can run the ${scriptRuntimes(scriptSkill).join(', ')} script required by ${scriptSkill.name}. Allow the required program in this chat's permissions and enable folder access for its provider.`)
-  if (need.edits) why.push('it asks for changes to files')
-  // File work needs at least a strong local model.
-  let start = list.findIndex(m => A.strength(m) >= Math.max(A.MIN[level], need.tools ? 2 : 1))
-  if (code && start >= 0 && list[start].id !== codeId) { const c = list.findIndex(m => m.id === codeId); if (c >= 0 && A.strength(list[c]) >= A.MIN[level] - 0) start = Math.min(start, c) }
-  if (start < 0) start = Math.max(0, list.length - 1)
-  // Tool work that isn't trivial goes straight to Sonnet when it's on the list: Claude answers aren't re-checked.
-  if (need.tools && level !== 'simple' && list[start]?.kind === 'claude') { const so = list.findIndex(m => m.id === 'claude-sonnet'); if (so > start) start = so }
-  return { list, start, level, why: why.join('; ') || `${level} task` }
-}
-// May this answer leave the PC for this model? Asks in the chat when settings say so.
-async function cloudAllowed(chat, reply, info, reason, signal) {
-  const eff = effective(chat)
-  const privacy = enforcePrivacyPolicy({ project: eff.project, settings: getSettings(), modelInfo: info })
-  if (!privacy.allowed) return false
-  if (eff.project?.privacyPolicy === 'allow-cloud' && getSettings().autoCloud !== 'never') return true
-  const mode = getSettings().autoCloud
-  if (mode === 'always' || (mode === 'chat' && chat.cloudOK)) return true
-  if (mode === 'never') return false
-  reply.awaiting = { modelId: info.id, reason, perChat: mode === 'chat', files: (chat.messages[chat.messages.indexOf(reply) - 1]?.files || []).length }
-  chat.status = 'needs-input'
-  saveRun(chat); send('chat:changed', { chatId: chat.id })
-  notifyInputNeeded(info)
-  const choice = await new Promise(res => {
-    approvals.set(reply.id, res)
-    signal.addEventListener('abort', () => res('local'), { once: true })
-  })
-  approvals.delete(reply.id)
-  delete reply.awaiting
-  if (choice === 'chat') chat.cloudOK = true
-  if (choice === 'always') setSettings({ autoCloud: 'always' })
-  chat.status = 'working'
-  saveRun(chat); send('chat:changed', { chatId: chat.id })
-  return choice === 'once' || choice === 'chat' || choice === 'always'
-}
-// What the answering model was told besides the question: chat/project instructions and any skills.
-function givenTo(chat, info, question) {
-  const skills = info.kind === 'ollama' ? [...new Set([...(info.skills || []), ...(question.skill ? [question.skill] : [])])] : (question.skill ? [question.skill] : [])
-  return [effective(chat).instructions, ...skills.map(n => `Skill "${n}":\n${B.skillText(n, { userDataDir: USER() }) || ''}`)].filter(Boolean).join('\n\n')
-}
-async function autoVerdict(chat, question, answerText, signal, answeredBy, activity, budget = null) {
-  const reviewer = selectReviewer(modelCache, answeredBy.id, { privacy: 'local-only' })
-  if (!reviewer) return { adequate: true, reviewSkipped: 'No different available local model can independently review this answer.' }
-  const info = reviewer
-  const qi = chat.messages.indexOf(question)
-  const toolLog = answeredBy.kind === 'ollama' ? (activity || []).filter(a => !/^Checking /.test(a)).join('; ') : null
-  if (A.unfoundedClaim(answerText, toolLog ?? null)) return { adequate: false, problem: 'It says it inspected or read things, but it used no tools, so it could not have.' }
-  const prompt = A.checkPrompt(userContent(question, { inlineFiles: true }), answerText, givenTo(chat, answeredBy, question), { context: recentContext(chat, qi + 1), folders: usesFolder(answeredBy, effective(chat)), toolLog })
-  const inputTokens = Math.ceil(prompt.length / 4), permit = budget?.canStart({ modelId: info.id, inputTokens, outputTokens: 256 })
-  if (permit && !permit.allowed) return { adequate: true, reviewSkipped: permit.reason, reviewerId: info.id }
-  const started = Date.now()
-  try {
-    const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], ctx: 16384, keepAlive: '2m', format: A.CHECK_SCHEMA, onText: () => {}, signal })
-    budget?.record({ modelId: info.id, inputTokens, outputTokens: 256, usage: r.usage, elapsedMs: Date.now() - started })
-    try { return { ...JSON.parse(r.text.trim().replace(/^```(?:json)?|```$/g, '')), reviewerId: info.id, usage: r.usage || null } }
-    catch { return { adequate: true, reviewSkipped: 'Independent reviewer returned non-JSON output; keeping answer.', reviewerId: info.id, usage: r.usage || null } }
-  } catch (e) {
-    if (signal?.aborted) throw e
-    return { adequate: true, reviewSkipped: `Independent reviewer unavailable (${e.message}); keeping answer.`, reviewerId: info.id }
-  }
-}
-// Replace the placeholder title (the first prompt's text) with a short topic name from the local router model.
-// Runs once, after the first answer; a rename made by the user in the meantime is kept.
-const TITLE_SCHEMA = { type: 'object', required: ['title'], properties: { title: { type: 'string' } } }
-async function retitle(chatId) {
-  try {
-    const chat = loadChat(chatId)
-    await models()
-    const id = fastLocalModelId()
-    if (!chat?.titleAuto || getSettings().autoTitle === false) return
-    const q = chat.messages.find(m => m.role === 'user')
-    // Quorum answers are stored under the quorum message, not alongside it.
-    const a = chat.messages.flatMap(m => m.role === 'quorum' ? (m.answers || []) : [m])
-      .find(m => m.role === 'assistant' && m.text && !m.failed)
-    if (!q || !a) return
-    const prompt = `Write a short title for this chat, 3 to 6 words, naming its topic. Use sentence case, no quotes and no ending punctuation. Do not copy the user's first words. Reply with JSON.\n\nUser's message:\n${q.text.slice(0, 1500)}\n\nStart of the answer:\n${a.text.slice(0, 1500)}`
-    const budget = createBudgetGuard(getProject(chat.projectId))
-    const inputTokens = estimateTokens(prompt)
-    const permit = id ? budget.canStart({ modelId: id, isCloud: false, inputTokens, outputTokens: 48 }) : { allowed: false }
-    const started = Date.now()
-    const r = (id && permit.allowed) ? await B.runOllama({ model: modelInfo(id).model, turns: [{ role: 'user', content: prompt }], ctx: 4096, keepAlive: '2m', think: false, format: TITLE_SCHEMA, onText: () => {}, signal: AbortSignal.timeout(15000) }).catch(() => ({ text: '' })) : { text: '' }
-    if (id && permit.allowed && r.text) budget.record({ modelId: id, isCloud: false, inputTokens, outputTokens: 48, usage: r.usage, elapsedMs: Date.now() - started })
-    const raw = String(r.text || '').trim().replace(/^```(?:json)?\s*|\s*```$/g, '')
-    let candidate
-    try { candidate = JSON.parse(raw).title } catch { if (!/[{}\n]/.test(raw) && raw.split(/\s+/).length <= 10) candidate = raw }
-    const title = String(candidate || fallbackTitle(q.text)).replace(/\s+/g, ' ').replace(/^["'“”]+|["'“”.]+$/g, '').trim().slice(0, 60)
-    const fresh = loadChat(chatId)
-    if (!title || !fresh?.titleAuto) return
-    saveChat({ ...fresh, title, titleAuto: false })
-    send('chat:changed', { chatId })
-  } catch (e) {
-    // Keep the first-prompt title, but make a failed local title request visible for troubleshooting.
-    send('app:error', `Couldn't generate a chat name: ${e.message}`)
-  }
-}
-async function autoAnswer(chat, reply, ac) {
-  hydrateBackendCooldowns()
-  const started = Date.now(), signal = ac.signal
-  const { upto, question } = questionOf(chat, reply)
-  const project = getProject(chat.projectId)
-  const budget = createBudgetGuard(project, reply.resourceBudget)
-  const highRisk = /\b(clinical|irb|informed consent|regulatory|medical device|participant safety|statistical analysis|p\s*[<=>]|sample size|student grading|grade an exam)\b/i.test(question.text || '')
-  const push = () => send('chat:stream', { chatId: chat.id, msgId: reply.id, text: reply.text, activity: reply.activity, outputs: reply.outputs })
-  const step = t => { reply.activity.push(t); push() }
-  try {
-    const route = await routeFor(chat, question, signal, step, budget)
-    reply.auto.why = route.why
-    const reviewRequired = shouldIndependentlyReview({ risk: highRisk ? 'high' : 'low', complexity: /complex|expert/i.test(route.why) ? 'complex' : 'routine' })
-    reply.auto.reviewRequired = reviewRequired
-    let i = route.start, reason = route.why, retryWith = null
-    while (i < route.list.length && !signal.aborted) {
-      const info = route.list[i]
-      const key = info.kind === 'ollama' ? info.id : info.kind
-      const requestText = userContent(question, { inlineFiles: true }) + givenTo(chat, info, question)
-      const inputTokens = Math.ceil(requestText.length / 4), outputTokens = 1024
-      const budgetDecision = budget.canStart({ modelId: info.id, isCloud: info.kind !== 'ollama', inputTokens, outputTokens })
-      if (!budgetDecision.allowed) {
-        reason = budgetDecision.reason
-        reply.auto.steps.push({ modelId: info.id, outcome: 'budget-blocked', note: reason })
-        if (!reply.text) failSlot(reply, new Error(`Auto stopped before ${info.label}: ${reason}`))
-        else reply.auto.note = reason
-        break
-      }
-      if ((backendCooldowns.get(key) || 0) > Date.now()) { reason = `${info.label} is temporarily unavailable`; reply.auto.steps.push({ modelId: info.id, outcome: 'failed', note: reason }); i++; continue }
-      if (info.kind !== 'ollama' && !(await cloudAllowed(chat, reply, info, reason, signal))) { reply.auto.keptLocal = true; break }
-      if (signal.aborted) break
-      Object.assign(reply, { modelId: info.id, text: '', failed: false, error: undefined, activity: [], outputs: [], cost: undefined })
-      reply.auto.picked = info.id
-      saveRun(chat); send('chat:changed', { chatId: chat.id })
-      const claudeTried = reply.auto.steps.some(x => modelInfo(x.modelId).kind === 'claude')
-      // Each model but the last gets a smart stall watchdog (60s cold-start / 45s mid-stream silence) + total duration cap.
-      const mins = +getSettings().autoMinutes || 0, lastLevel = i === route.list.length - 1
-      const attempt = new AbortController(), onStop = () => attempt.abort()
-      signal.addEventListener('abort', onStop, { once: true })
-      let timedOut = false, stalled = false, hadProgress = false
-      const timer = mins > 0 && !lastLevel ? setTimeout(() => { timedOut = true; attempt.abort() }, mins * 60_000) : null
-      let stallTimer = null
-      const armStall = ms => {
-        clearTimeout(stallTimer)
-        if (!lastLevel) stallTimer = setTimeout(() => { stalled = true; attempt.abort() }, ms)
-      }
-      armStall(60_000)
-      const onProgress = () => { hadProgress = true; armStall(45_000) }
-      let r, err
-      const feedback = retryWith?.modelId === info.id ? retryWith : null
-      const callStarted = Date.now()
-      try { r = await runSlot(chat, reply, info, upto, attempt.signal, { useSession: !claudeTried, feedback, onProgress }) } catch (e) { err = e } finally { clearTimeout(timer); clearTimeout(stallTimer); signal.removeEventListener('abort', onStop) }
-      if (r) budget.record({ modelId: info.id, isCloud: info.kind !== 'ollama', inputTokens, outputTokens, usage: r.usage, actualCostUsd: r.cost, elapsedMs: Date.now() - callStarted })
-      if (signal.aborted) { reply.stopped = true; if (ac.pauseRequested) reply.paused = true; break }
-      if (stalled) err = new Error(hadProgress ? 'Stalled with no new output for 45 seconds' : 'No response started within 60 seconds')
-      else if (timedOut) err = new Error(`No answer after ${mins} minute${mins === 1 ? '' : 's'}`)
-      if (err || !r?.text?.trim() || r.aborted) {
-        const wait = cooldown(err?.message || '')
-        if (wait) { backendCooldowns.set(key, Date.now() + wait); saveBackendCooldowns() }
-        if (reply.outputs.length) { failSlot(reply, new Error('Task interrupted after writing files; inspect outputs before retrying. ' + (err?.message || 'Incomplete answer'))); break }
-        reply.text = ''
-        reason = `${info.label} couldn't answer: ${err?.message || 'it returned nothing'}`
-        reply.auto.steps.push({ modelId: info.id, outcome: 'failed', errorType: classifyBackendError(err?.message || ''), cooldownUntil: wait ? Date.now() + wait : null, note: err?.message || 'Empty answer' })
-        retryWith = null
-        i++; continue
-      }
-      finishSlot(reply, r, started)
-      if (backendCooldowns.delete(key)) saveBackendCooldowns()
-      if (reply.outputs.length) break // Do not repeat a task that has already written files.
-      const last = i === route.list.length - 1
-
-      // 1. Instant (<1 ms, 0 VRAM swap) deterministic check on every non-final answer.
-      const toolLog = info.kind === 'ollama' ? (reply.activity || []).filter(a => !/^Checking /.test(a)).join('; ') : null
-      const det = A.deterministicCheck(reply.text, { folders: usesFolder(info, effective(chat)), toolLog })
-      if (!det.adequate && !last) {
-        reason = `${info.label}'s answer fell short: ${det.problem}`
-        reply.auto.steps.push({ modelId: info.id, outcome: 'fell short', note: det.problem, text: reply.text, outputs: reply.outputs })
-        // Only retry the SAME local model (still warm in VRAM!) when it made a fixable tool-use slip.
-        if (det.retrySameModel && info.kind === 'ollama' && !retryWith) {
-          retryWith = { modelId: info.id, text: reply.text, problem: det.problem }
-          step(`Nudging ${info.label} to use its tools`)
-          continue
-        }
-        retryWith = null
-        i++; continue
-      }
-
-      // 2. Second-model LLM check: reserved for high-risk/complex tasks, or non-simple local answers when autoCheck is on.
-      // Never swap VRAM to check a simple local answer or re-check Gemini/ChatGPT/Claude unless high-risk reviewRequired is set.
-      const needsLlmCheck = reviewRequired || (getSettings().autoCheck && !last && info.kind === 'ollama' && route.level !== 'simple')
-      if (!needsLlmCheck) break
-      step(`Checking ${info.label}'s answer`)
-      const v = await autoVerdict(chat, question, reply.text, signal, info, [...reply.activity], budget)
-      if (signal.aborted) break
-      if (v.reviewerId) reply.auto.review = { agentId: 'scientific-reviewer', modelId: v.reviewerId, reason: 'Independent local review of the answer.' }
-      if (v.reviewSkipped) reply.auto.reviewSkipped = v.reviewSkipped
-      if (v.reviewSkipped && reviewRequired) reply.auto.humanReviewRequired = true
-      if (v.adequate !== false) { reply.auto.checked = !v.reviewSkipped; break }
-      reason = `${info.label}'s answer fell short: ${v.problem || 'the check failed it'}`
-      reply.auto.steps.push({ modelId: info.id, outcome: 'fell short', note: v.problem || '', text: reply.text, outputs: reply.outputs })
-      // Punt immediately to the next stronger model rather than swapping VRAM twice to retry a weaker local model.
-      retryWith = null
-      i++
-    }
-    if (reply.auto.keptLocal || (!reply.text && !reply.stopped)) {
-      const best = [...reply.auto.steps].reverse().find(x => x.text)
-      if (best) {
-        reply.auto.steps = reply.auto.steps.filter(x => x !== best)
-        Object.assign(reply, { modelId: best.modelId, text: best.text, outputs: best.outputs || [], failed: false })
-        reply.auto.note = reply.auto.keptLocal ? `Kept on this PC. The check said: ${best.note}` : `No stronger model could answer. The check said: ${best.note}`
-      } else if (!reply.text) {
-        failSlot(reply, new Error(reply.auto.keptLocal
-          ? `Kept on this PC, but no local model can do this (${reason}). Allow sending it, or pick a model yourself.`
-          : `No model in the Auto list could answer. Last problem: ${reason}`))
-      }
-    }
-  } catch (e) { if (!signal.aborted) failSlot(reply, e); else { reply.stopped = true; if (ac.pauseRequested) reply.paused = true } } finally {
-    reply.auto.resourceConsumption = budget.snapshot()
-    delete reply.awaiting
-    reply.stronger = nextStronger(chat, reply)
-    reply.pending = false
-    reply.seconds = Math.round((Date.now() - started) / 1000)
-    running.delete(chat.id)
-    chat.status = completedChatStatus(chat)
-    saveRun(chat)
-    send('chat:changed', { chatId: chat.id })
-    notifyCompleted()
-    void retitle(chat.id)
-  }
-}
-// The next model up from an answer's model, for the "Try a stronger model" button. Opus sits above Auto's ceiling.
-function nextStronger(chat, reply) {
-  if (reply.role !== 'assistant' || reply.modelId === 'auto') return null
-  const { question } = questionOf(chat, reply)
-  if (!question || question.role !== 'user') return null
-  const eff = effective(chat)
-  const selectedSkills = skillRunsFor(question, modelInfo(reply.modelId), eff.project)
-  const scriptSkill = asksToRunSkillScripts(question) ? selectedSkills.find(skillHasScripts) : null
-  const need = A.needsOf(question, MAX_FILE_CHARS, name => !!scriptSkill || skillHasScripts(activeSkills(eff.project).find(x => x.id === name || x.name === name || x.dir === name)))
-  const permission = levelOf(eff.permission)
-  need.toolOK = m => usesFolder(m, eff)
-  if (scriptSkill) { need.tools = true; need.toolOK = m => modelCapabilities(m, { folderAccess: usesFolder(m, eff), permission, skill: scriptSkill, availableRuntimes: installedRuntimes() }).canRunSkillScripts }
-  else if (A.pointsAtLocalFiles(question)) need.tools = true
-  const cur = modelInfo(reply.modelId)
-  const ids = [...new Set([...getSettings().autoLadder, 'claude-sonnet', 'claude-opus'])]
-  const list = ids.map(modelInfo).filter(m => A.eligible(m, need) && enforcePrivacyPolicy({ project: eff.project, settings: getSettings(), modelInfo: m }).allowed)
-  const at = list.findIndex(m => m.id === cur.id)
-  const next = at >= 0 ? list[at + 1] : list.find(m => A.strength(m) > A.strength(cur) || (cur.kind === 'claude' && m.id === 'claude-opus' && cur.id !== 'claude-opus'))
-  return next && next.id !== cur.id ? next.id : null
-}
-// Rerun the last answer with the next model up. The old answer stays visible as an earlier attempt.
-async function tryStronger({ chatId, msgId: id }) {
-  const chat = loadChat(chatId)
-  if (running.has(chatId)) throw new Error('This chat is still answering')
-  await models()
-  const reply = chat?.messages.at(-1)
-  if (!reply || reply.id !== id) throw new Error('Only the last answer can be retried with a stronger model.')
-  const target = reply.stronger || nextStronger(chat, reply)
-  if (!target) throw new Error('There is no stronger model for this answer.')
-  reply.auto = reply.auto || { steps: [] }
-  reply.auto.steps.push({ modelId: reply.modelId, outcome: 'replaced', note: 'You asked for a stronger model', text: reply.text, outputs: reply.outputs })
-  delete reply.auto.note
-  const prevClaude = modelInfo(reply.modelId).kind === 'claude'
-  Object.assign(reply, { modelId: target, text: '', failed: false, error: undefined, activity: [], outputs: [], cost: undefined, stopped: false, pending: true, stronger: null })
-  chat.status = 'working'
-  reply.auto.picked = target
-  saveChat(chat)
-  const ac = running.start(chatId)
-  send('chat:changed', { chatId })
-  void answer(chat, reply, modelInfo(target), ac, { useSession: !prevClaude })
-}
-
-// The comparison and check model: any model, run read-only with no chat history.
-async function runJudge(chat, slotObj, prompt, signal, budget = null) {
-  const eff = effective(chat)
-  const info = modelInfo(slotObj.modelId)
-  const privacyCheck = enforcePrivacyPolicy({ project: eff.project, settings: getSettings(), modelInfo: info })
-  if (!privacyCheck.allowed) throw new Error(privacyCheck.reason)
-  const guard = budget || createBudgetGuard(eff.project)
-  const inputTokens = estimateTokens(prompt), outputTokens = 768
-  const permit = guard.canStart({ modelId: info.id, isCloud: info.kind !== 'ollama', inputTokens, outputTokens })
-  if (!permit.allowed) throw new Error(`Budget limit reached before ${info.label}: ${permit.reason}`)
-  const onText = t => { slotObj.text = t; send('chat:stream', { chatId: chat.id, msgId: slotObj.id, text: t, activity: [] }) }
-  if (info.kind === 'missing') throw new Error(`The comparison model "${info.id}" isn't available. Pick another in Settings > Quorum.`)
-  const callStarted = Date.now()
-  let r
-  if (info.kind === 'claude') r = await B.runClaude({ model: info.model, prompt, cwd: eff.cwd, level: levelOf('safe'), connectors: getSettings().connectors, onText, signal })
-  else if (info.kind === 'ollama') r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], ctx: Math.max(info.ctx || 0, 16384), think: info.think, onText, signal })
-  else r = await B.runCli({ kind: info.kind, turns: [{ role: 'user', content: prompt }], onText, signal, userData: USER() })
-  guard.record({ modelId: info.id, isCloud: info.kind !== 'ollama', inputTokens, outputTokens, usage: r.usage, actualCostUsd: r.cost, elapsedMs: Date.now() - callStarted })
-  return r
-}
-const judgeId = (chat = null, excludeModelId = null) => {
-  const eff = chat ? effective(chat) : null
-  const id = B.resolveModelId(getSettings().judgeModel)
-  const chosen = modelInfo(id)
-  if (eff?.privacyPolicy === 'local-only' && chosen.kind !== 'ollama') {
-    const local = selectReviewer(modelCache, excludeModelId, { privacy: 'local-only' }) || modelCache.find(m => m.kind === 'ollama' && !m.hidden && !m.embedding)
-    if (local) return local.id
-  }
-  return chosen.kind === 'missing' ? 'claude-sonnet' : id
-}
-
-async function compareInto(chat, q, signal, budget = null) {
-  const i = chat.messages.indexOf(q)
-  const question = chat.messages[i - 1]
-  const answers = q.answers.filter(a => !a.failed && a.text).map(a => `### ${modelInfo(a.modelId).label}\n${a.text}`).join('\n\n')
-  const prompt = `${getSettings().compareRules}\n\n---\n\nQuestion:\n${userContent(question, { inlineFiles: false })}\n\n---\n\nAnswers:\n\n${answers}`
-  q.compare = slot(judgeId(chat), { role: 'compare' })
-  saveRun(chat)
-  send('chat:changed', { chatId: chat.id })
-  const started = Date.now()
-  try {
-    finishSlot(q.compare, await runJudge(chat, q.compare, prompt, signal, budget), started)
-  } catch (e) { failSlot(q.compare, e) }
-  q.compare.pending = false
-  q.compare.seconds = Math.round((Date.now() - started) / 1000)
-}
-
-async function compareQuorum({ chatId, msgId: id }) {
-  const chat = loadChat(chatId)
-  const q = chat?.messages.find(m => m.id === id && m.role === 'quorum')
-  if (!q) throw new Error('Quorum answers not found')
-  if (running.has(chatId)) throw new Error('This chat is still answering')
-  await models()
-  const ac = new AbortController()
-  chat.status = 'working'
-  running.start(chatId, ac)
-  try { await compareInto(chat, q, ac.signal) } finally { running.delete(chatId); chat.status = completedChatStatus(chat); saveRun(chat); send('chat:changed', { chatId }); notifyCompleted() }
-}
-
-// Find an answer anywhere in a chat: a normal message or one inside a quorum turn.
-function findAnswer(chat, id) {
-  for (let i = 0; i < chat.messages.length; i++) {
-    const m = chat.messages[i]
-    if (m.id === id) return { ans: m, index: i }
-    const a = m.answers?.find(x => x.id === id)
-    if (a) return { ans: a, index: i, quorum: m }
-  }
-  return null
-}
-
-async function checkAnswer({ chatId, msgId: id }) {
-  const chat = loadChat(chatId)
-  const found = chat && findAnswer(chat, id)
-  if (!found || found.index < 1) throw new Error('Answer not found')
-  if (running.has(chatId)) throw new Error('This chat is still answering')
-  await models()
-  const { ans, index } = found
-  const q = [...chat.messages.slice(0, index)].reverse().find(m => m.role === 'user')
-  const files = (q?.files || []).filter(f => !f.image).map(f => `Source file ${f.name}:\n${f.text ?? `(read it at ${f.path})`}`).join('\n\n')
-  const prompt = `${getSettings().checkRules}\n\n---\n\nQuestion:\n${q?.text ?? ''}\n\n${files || 'No source file was attached.'}\n\n---\n\nAnswer from ${modelInfo(ans.modelId).label}:\n${ans.text}`
-  const check = slot(judgeId(chat, ans.modelId), { role: 'check', checks: ans.id })
-  chat.messages.splice(index + 1, 0, check)
-  chat.status = 'working'
-  saveChat(chat)
-  const ac = new AbortController()
-  running.start(chatId, ac)
-  send('chat:changed', { chatId })
-  const started = Date.now()
-  try {
-    finishSlot(check, await runJudge(chat, check, prompt, ac.signal), started)
-  } catch (e) { failSlot(check, e) } finally {
-    check.pending = false
-    check.seconds = Math.round((Date.now() - started) / 1000)
-    running.delete(chatId)
-    chat.status = completedChatStatus(chat)
-    saveRun(chat)
-    send('chat:changed', { chatId })
-    notifyCompleted()
   }
 }
 
@@ -1518,6 +861,21 @@ async function runTestScript() {
   app.quit()
 }
 
+const MATERIAL_CHARS = 60_000 // per attached file in a guided task
+
+// What the other main-process files need from this one. Values that change are read through getters.
+const host = { USER, models, getProject, agentsStore, activeSkills, asksToRunSkillScripts, skillHasScripts, levelOf, getSettings, modelInfo,
+    createBudgetGuard, send, extractText, templatesStore, libraryStore, MATERIAL_CHARS, cachedSkills, skillsStore, invalidateSkillsCache, TEST,
+    loadChat, effective, workbenchExtraRoots, run, findPdftotext, skillRunsFor, MAX_FILE_CHARS, usesFolder, workedWithFiles, typedDirsFor,
+    recentContext, webOK, saveRun, notifyInputNeeded, getProjects, saveProjects, setSettings, userContent, saveChat, hydrateBackendCooldowns,
+    failSlot, backendCooldowns, runSlot, saveBackendCooldowns, finishSlot, running, completedChatStatus, notifyCompleted, answer, slot,
+  get modelCache() { return modelCache }, get win() { return win } }
+const autoMode = require('./auto_mode')(host)
+const { approvals, retitle, autoAnswer, nextStronger, tryStronger,
+    compareInto, compareQuorum, checkAnswer } = autoMode
+Object.assign(host, autoMode)
+const { deckModelId, runDeck, planDeck, buildDeck, reviewDeck } = require('./decks')(host)
+
 app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus() } })
 app.whenReady().then(() => {
   recoverInterruptedChats()
@@ -1526,118 +884,7 @@ app.whenReady().then(() => {
     return fn(arg)
   })
   const existing = p => typeof p === 'string' && path.isAbsolute(p) && fs.existsSync(p)
-  const missions = new MissionEngine(USER(), async (step, prompt, context = {}) => {
-    await models()
-    const project = getProject(context.projectId)
-    const overrides = agentsStore().readOverrides()
-    const agent = getAgent(step.agent, { overrides, project })
-    const catalog = activeSkills(project)
-    const skillRefs = [...new Set([...(step.skills || []), ...agent.skills])]
-    const selected = skillRefs.map(ref => catalog.find(s => s.id === ref || s.name === ref || s.dir === ref)).filter(Boolean)
-    for (const match of suggestSkills(catalog, prompt, 3)) if (!selected.some(s => s.id === match.skill.id)) selected.push(match.skill)
-    const selectedSkills = selected.slice(0, 3)
-    const requestsScript = asksToRunSkillScripts({ text: step.instruction })
-    const scriptSkill = requestsScript ? selectedSkills.find(skillHasScripts) : null
-    const permission = levelOf(step.permission || project?.permission || getSettings().permission)
-    const s = getSettings()
-    const effectiveProject = context.privacyLock === 'local-only'
-      ? { ...(project || {}), name: project?.name || 'Local-only mission', privacyPolicy: 'local-only' }
-      : project
-    const privacy = effectivePrivacyPolicy(effectiveProject, s)
-    const asked = B.resolveModelId(step.modelId)
-    const requestedAuto = asked === 'auto' || !asked
-    const candidates = requestedAuto ? s.autoLadder.map(id => modelInfo(B.resolveModelId(id))) : [modelInfo(asked)]
-    const cloudAllowedForMission = privacy !== 'local-only' && (step.allowCloud === true || step.escalateToCloud === true || privacy === 'allow-cloud') && agent.escalationPolicy?.allowCloud !== false
-    let suitable = candidates.filter(candidate => {
-      if (!candidate || candidate.kind === 'missing' || candidate.kind === 'auto') return false
-      if (!enforcePrivacyPolicy({ project: effectiveProject, settings: s, modelInfo: candidate }).allowed) return false
-      if (!cloudAllowedForMission && candidate.kind !== 'ollama') return false
-      if (scriptSkill) return modelCapabilities(candidate, { folderAccess: candidate.kind === 'ollama' ? !!s.fileAccess.local : !!s.fileAccess.cloud, permission, skill: scriptSkill, availableRuntimes: installedRuntimes() }).canRunSkillScripts
-      return true
-    })
-    // Single-step cloud escalation: if explicitly requested for this step (and permitted by privacy),
-    // pick the first eligible cloud model for THIS step only; subsequent steps automatically de-escalate to local.
-    if (step.escalateToCloud && cloudAllowedForMission) {
-      const cloudOnly = suitable.filter(c => c.kind !== 'ollama')
-      if (cloudOnly.length) suitable = cloudOnly
-    }
-    const info = suitable[0]
-    if (!info) throw new Error(requestedAuto
-      ? `No available model meets the mission step's privacy (${privacy}) and tool requirements for ${agent.name}. Allow cloud use explicitly or add a capable local model/permission.`
-      : `Mission model "${step.modelId}" is unavailable or blocked by privacy (${privacy}) / tool requirements.`)
-    const budget = createBudgetGuard(project, mergeBudgets(agent.defaultBudget, step.resourceBudget))
-    const inputTokens = estimateTokens(prompt), outputTokens = 1024
-    const permit = budget.canStart({ modelId: info.id, isCloud: info.kind !== 'ollama', inputTokens, outputTokens })
-    if (!permit.allowed) throw new Error(`Mission step blocked by budget: ${permit.reason}`)
-    const usedCloud = info.kind !== 'ollama'
-    const modelReason = step.escalateToCloud && usedCloud
-      ? `Single-step escalation to ${info.label}; next step returns to local-first automatically.`
-      : requestedAuto
-        ? (!usedCloud ? `Selected the lowest-cost capable local model (${info.label}); mission inputs stay on this computer.${context.prevWasCloud ? ' Automatically de-escalated back to local.' : ''}` : `Selected ${info.label}; mission policy permits cloud use.`)
-        : `Explicit mission model selection: ${info.label}.`
-    const missionDir = (project?.cwd && fs.existsSync(project.cwd)) ? project.cwd : path.join(USER(), 'mission-workdir', context.runId)
-    fs.mkdirSync(missionDir, { recursive: true })
-    const stages = selectedSkills.map(skill => stageSkillWorkspace(skill))
-    const stageDirs = stages.map(stage => stage.dir)
-    const skillContexts = selectedSkills.map(skill => ({ skill, context: B.skillContext(skill.id, { userDataDir: USER(), request: prompt, maxChars: Math.floor(9000 / Math.max(1, selectedSkills.length)), maxResources: 2 }) }))
-    const resources = skillContexts.flatMap(x => x.context.resources.map(r => ({ skill: x.skill.name, ...r })))
-    const skillMeta = skillContexts.map(x => ({ id: x.skill.id, name: x.skill.name, version: x.skill.version || null, source: x.skill.source, agentId: agentForSkill(x.skill, { overrides, project }).id, resources: x.context.resources }))
-    const system = [buildAgentSystemPrompt(agent), project?.instructions ? `Project "${project.name}":\n${project.instructions}` : '', ...skillContexts.map(x => `Skill: ${x.skill.name}\n${x.context.text}`),
-      stageDirs.length ? `Temporary skill copies are at ${selectedSkills.map((skill, i) => `${skill.name}: ${stageDirs[i]}`).join('; ')}. Use scripts only if needed and permitted. Installed sources are unchanged.` : '']
-      .filter(Boolean).join('\n\n')
-    const toolLog = [], artifactPaths = []
-    const onText = text => send('mission:stream', { runId: context.runId, text })
-    const onActivity = detail => toolLog.push(String(detail))
-    const onFile = file => { if (!artifactPaths.includes(file)) artifactPaths.push(file) }
-    const readers = selectedSkills.map(skill => ({ id: skill.id, name: skill.name, read: rel => B.readSkillResource(skill.id, rel, { userDataDir: USER() }) }))
-    try {
-      const callStarted = Date.now()
-      let result
-      if (info.kind === 'ollama') {
-        const canRunScience = permission.full || (permission.commands || []).some(c => ['python', 'python3', 'rscript'].includes(c.toLowerCase()))
-        const runScience = canRunScience ? args => runScientificScript({ ...args, workspaceRoot: missionDir, projectVenv: project?.pythonVenv || null, python: getSettings().pythonPath || 'python', signal: context.signal, onActivity }) : null
-        const tools = info.tools ? T.makeTools({ root: missionDir, extraRoots: stageDirs, level: permission, readDoc: extractText, writeDoc: createWord, editWord: editDocx, editWordStructure: editDocxStructure, runScience, templateLibrary: templatesStore(), allowedTemplateIds: project?.templates || null, localLibrary: libraryStore(), skillReaders: readers, onFile, onActivity, signal: context.signal, web: false }) : null
-        result = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], system, ctx: info.ctx, think: info.think, tools, onText, onActivity, signal: context.signal })
-      } else if (info.kind === 'claude') {
-        result = await B.runClaude({ model: info.model, prompt, cwd: missionDir, extraDirs: stageDirs, system, level: permission, connectors: [], onText, onActivity, onFile, signal: context.signal })
-      } else if (['gemini', 'codex'].includes(info.kind)) {
-        result = await B.runCli({ kind: info.kind, turns: [{ role: 'user', content: prompt }], system, folder: missionDir, extraDirs: stageDirs, level: permission, onText, signal: context.signal, userData: USER() })
-      } else throw new Error(`Mission model type "${info.kind}" isn't supported`)
-      budget.record({ modelId: info.id, isCloud: info.kind !== 'ollama', inputTokens, outputTokens, usage: result.usage, actualCostUsd: result.cost, elapsedMs: Date.now() - callStarted })
-      const artifacts = artifactPaths.filter(file => { try { return fs.statSync(file).isFile() && fs.statSync(file).size >= 0 } catch { return false } })
-      const contractCheck = validateAgentOutput(agent, { text: result.text, artifacts, tools: toolLog })
-      return { ...result, modelId: info.id, modelReason, agent: agent.id, skills: skillMeta, resources, usage: result.usage || null, tools: toolLog, artifacts,
-        validation: { artifactPathsChecked: artifacts.length, providerReportedUsage: !!result.usage?.providerReported, cloudAllowed: cloudAllowedForMission, usedCloud, privacyPolicy: privacy, contract: contractCheck, budget: budget.snapshot() } }
-    } finally { for (const stage of stages) stage.cleanup() }
-  })
-  // Seed built-in Clinical, Analysis, and Teaching guided workflow kits (never overwrites user edits).
-  seedBuiltinWorkflows(missions)
-  const missionHooks = () => ({
-    onProgress: p => send('mission:progress', p),
-    inspectTemplate: tplId => templatesStore().inspect(tplId),
-    populateTemplate: ({ templateId, outputName, values, allowPartial, projectId, runId }) => {
-      const tpl = templatesStore().get(templateId)
-      if (!tpl) throw new Error(`Template not found: ${templateId}`)
-      const proj = getProject(projectId)
-      const dir = (proj?.cwd && fs.existsSync(proj.cwd)) ? proj.cwd : path.join(USER(), 'mission-workdir', runId)
-      fs.mkdirSync(dir, { recursive: true })
-      const dest = path.join(dir, `${outputName.replace(/[\\/:*?"<>|]+/g, '_')}${tpl.format}`)
-      return templatesStore().populate(templateId, dest, values, { allowPartial })
-    },
-  })
-  handle('missions:list', () => missions.listMissions())
-  handle('missions:get', id => missions.getMission(id))
-  handle('missions:save', ({ id, definition }) => missions.saveMission(id, definition))
-  handle('missions:runs', () => missions.listRuns())
-  handle('missions:getRun', id => missions.getRun(id))
-  handle('missions:run', ({ id, input, projectId, templateId, fields }) => missions.runMission(id, input, { projectId: projectId || null, templateId: templateId || null, fields: fields || {}, ...missionHooks() }))
-  handle('missions:resume', id => missions.resumeMission(id, missionHooks()))
-  handle('missions:approve', arg => {
-    const runId = typeof arg === 'string' ? arg : arg?.id
-    return missions.approveMission(runId, { escalateNextStep: !!arg?.escalateNextStep, ...missionHooks() })
-  })
-  handle('missions:submitFeedback', ({ id, feedback, fields, escalateNextStep }) => missions.submitFeedback(id, { feedback, fields, escalateNextStep: !!escalateNextStep, ...missionHooks() }))
-  handle('missions:cancel', id => missions.cancelMission(id))
+  require('./ipc/missions')(handle, host)
   handle('agents:list', projectId => agentsStore().list(getProject(projectId)))
   handle('agents:save', ({ id, patch }) => agentsStore().saveOverride(id, patch))
   handle('agents:reset', id => agentsStore().resetOverride(id))
@@ -1697,18 +944,6 @@ app.whenReady().then(() => {
   })
   handle('chat:create', arg => newChat(typeof arg === 'string' ? { modelId: arg } : arg))
   handle('chat:delete', id => { running.stop(id); chatIndex?.delete(id); fs.rmSync(chatFile(id), { force: true }); return true })
-  // Editing a sent message: drop it and everything after it; the renderer then sends the new text.
-  handle('chat:editFrom', ({ chatId, msgId: id }) => {
-    const c = loadChat(chatId); if (!c) throw new Error('Chat not found')
-    if (running.has(chatId)) throw new Error('This chat is still answering. Stop it first.')
-    const i = c.messages.findIndex(m => m.id === id)
-    if (i < 0 || c.messages[i].role !== 'user') throw new Error('Message not found')
-    const old = c.messages[i]
-    c.messages = c.messages.slice(0, i)
-    c.claudeSessionId = null; c.claudeSyncedCount = 0 // the history changed, so Claude starts a fresh session from it
-    saveChat(c)
-    return { files: (old.files || []).map(f => f.path), skill: old.skill || null }
-  })
   handle('chat:update', ({ id, patch }) => {
     const c = loadChat(id); if (!c) return null
     if ('title' in patch && patch.title !== c.title) c.titleAuto = false
@@ -1725,17 +960,31 @@ app.whenReady().then(() => {
     const c = loadChat(id)
     if (!c) throw new Error('Chat not found')
     if (running.has(id)) throw new Error('This chat is already running')
-    const last = c.messages.at(-1)
-    const userIdx = c.messages.map(m => m.role).lastIndexOf('user')
-    if (userIdx < 0) throw new Error('Nothing to resume in this chat')
-    const user = c.messages[userIdx]
-    const wasQuorum = last?.role === 'quorum' ? (last.answers || []).map(a => a.modelId) : null
-    // Drop the paused/incomplete assistant turn and re-submit the user message cleanly.
-    c.messages = c.messages.slice(0, userIdx)
-    c.status = 'idle'
-    saveChat(c)
     activeChatId = id
-    return sendMessage({ chatId: id, text: user.text, files: (user.files || []).map(f => f.path).filter(Boolean), modelId: c.modelId, quorum: wasQuorum, skill: user.skill || null })
+    const last = c.messages.at(-1)
+    const background = job => { void job.catch(e => send('app:error', e.message)); return { chatId: id } }
+    // An interrupted check runs again on its answer; the answer itself stays.
+    const check = c.messages.findLast(m => m.role === 'check' && m.paused)
+    if (check) {
+      c.messages = c.messages.filter(m => m !== check)
+      c.status = 'idle'
+      saveChat(c)
+      const arg = { chatId: id, msgId: check.checks }
+      return background(c.messages.some(m => m.id === check.checks && m.role === 'deck') ? reviewDeck(arg) : checkAnswer(arg))
+    }
+    // The answers were in and only the comparison was interrupted.
+    if (last?.role === 'quorum' && last.answers?.length && last.answers.every(a => !a.paused && !a.pending) && last.answers.filter(a => !a.failed && a.text).length >= 2) {
+      delete last.paused
+      saveChat(c)
+      return background(compareQuorum({ chatId: id, msgId: last.id }))
+    }
+    // The storyboard was approved and only the build was interrupted.
+    if (last?.role === 'deck' && last.stage === 'building') { await buildDeck({ chatId: id, msgId: last.id }); return { chatId: id } }
+    const user = c.messages.findLast(m => m.role === 'user')
+    if (!user) throw new Error('Nothing to resume in this chat')
+    const quorum = last?.role === 'quorum' ? (last.answers || []).map(a => a.modelId) : null
+    const deck = last?.role === 'deck' ? last.opts : null
+    return sendMessage({ chatId: id, text: user.text, files: (user.files || []).map(f => f.path).filter(Boolean), modelId: c.modelId, quorum, skill: user.skill || null, deck, activeFile: user.activeFile || null, replaceFrom: user.id })
   })
   handle('chat:stronger', arg => { void tryStronger(arg).catch(e => send('app:error', e.message)); return true })
   handle('auto:approve', ({ msgId: id, choice }) => { approvals.get(id)?.(choice); return true })
@@ -1743,352 +992,14 @@ app.whenReady().then(() => {
   handle('chat:compare', arg => { void compareQuorum(arg).catch(e => send('app:error', e.message)); return true })
   handle('chat:export', arg => exportChat(arg))
   handle('usage:summary', async () => { await models(); return usageSummary() })
-  handle('skills:list', () => cachedSkills({ fresh: true }))
-  handle('skills:discoverGitHub', ({ owner } = {}) => skillsStore().discoverGitHubSkills({ owner }))
-  handle('skills:checkUpdates', () => skillsStore().checkGitHubUpdates())
-  handle('skills:importGitHub', ({ repository, ref, skillPath }) => { const r = skillsStore().importGitHub(repository, { ref, skillPath }); invalidateSkillsCache(); return r })
-  handle('skills:importLocal', async () => {
-    const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] })
-    if (r.canceled) return null
-    const imported = skillsStore().importDirectory(r.filePaths[0])
-    invalidateSkillsCache()
-    return imported
-  })
-  handle('skills:importZip', async () => {
-    const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Skill archive', extensions: ['zip'] }] })
-    if (r.canceled) return null
-    const imported = skillsStore().importZip(r.filePaths[0])
-    invalidateSkillsCache()
-    return imported
-  })
-  handle('skills:inspect', id => skillsStore().inspect(id))
-  handle('skills:preview', ({ id, path: file }) => skillsStore().previewResource(id, file))
-  handle('skills:review', ({ id, version, reviewed }) => { const r = skillsStore().setReviewed(id, version, reviewed); invalidateSkillsCache(); return r })
-  handle('skills:enable', ({ id, enabled }) => { const r = skillsStore().setEnabled(id, enabled); invalidateSkillsCache(); return r })
-  handle('skills:rollback', id => { const r = skillsStore().rollback(id); invalidateSkillsCache(); return r })
-  handle('templates:list', () => templatesStore().list())
-  handle('templates:inspect', ({ id, version }) => templatesStore().inspect(id, version))
-  handle('templates:update', ({ id, patch }) => templatesStore().updateMetadata(id, patch))
-  handle('templates:import', async metadata => {
-    const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Documents and templates', extensions: ['docx', 'xlsx', 'pptx', 'md', 'markdown', 'txt', 'csv', 'json'] }] })
-    return r.canceled ? null : templatesStore().importFile(r.filePaths[0], metadata || {})
-  })
-  handle('templates:restore', ({ id, version }) => templatesStore().restore(id, version))
-  handle('templates:populate', async ({ id, version, values, allowPartial, defaultDir }) => {
-    const tpl = templatesStore().get(id, version)
-    if (!tpl) throw new Error('Template not found')
-    const ext = tpl.format.replace(/^\./, '')
-    const baseName = `${tpl.name.replace(/[\\/:*?"<>|]+/g, '_')}-${new Date().toISOString().slice(0, 10)}.${ext}`
-    const r = TEST ? { canceled: false, filePath: path.join(TEST, baseName) } : await dialog.showSaveDialog(win, {
-      defaultPath: path.join(defaultDir || getSettings().defaultCwd, baseName),
-      filters: [{ name: `${ext.toUpperCase()} document`, extensions: [ext] }],
-    })
-    if (r.canceled || !r.filePath) return null
-    return templatesStore().populate(id, r.filePath, values || {}, { version, allowPartial: !!allowPartial })
-  })
-  handle('science:discover', async ({ workspaceRoot, projectVenv } = {}) => {
-    return discoverScientificEnvironment({ python: getSettings().pythonPath || 'python', workspaceRoot: workspaceRoot || getSettings().defaultCwd, projectVenv: projectVenv || null })
-  })
-  handle('science:createVenv', async ({ workspaceRoot, dirName } = {}) => {
-    if (!workspaceRoot || !fs.existsSync(workspaceRoot)) throw new Error('Select an existing project folder first')
-    return createProjectVenv(workspaceRoot, { basePython: getSettings().pythonPath || 'python', dirName: dirName || '.venv' })
-  })
+  require('./ipc/skills')(handle, host)
   handle('dialog:pickDocx', async () => {
     const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Word documents', extensions: ['docx'] }] })
     return r.canceled ? null : r.filePaths[0]
   })
-  const workbenchRuns = new Map()
-  const workbenchContext = ({ chatId, projectId, folder } = {}) => {
-    const c = chatId ? loadChat(chatId) : null
-    const eff = c ? effective(c) : null
-    const p = eff?.project || getProject(projectId)
-    const chatCwd = eff?.cwd || p?.cwd || getSettings().defaultCwd
-    const activeDir = (folder && fs.existsSync(folder)) ? folder : chatCwd
-    const attachedFiles = []
-    if (c) {
-      for (const m of c.messages || []) {
-        for (const f of m.files || []) if (f?.path && fs.existsSync(f.path)) attachedFiles.push(f.path)
-        for (const f of m.outputs || []) if (typeof f === 'string' && fs.existsSync(f)) attachedFiles.push(f)
-        for (const a of m.answers || []) for (const f of a.outputs || []) if (typeof f === 'string' && fs.existsSync(f)) attachedFiles.push(f)
-      }
-    }
-    const roots = [activeDir, chatCwd, ...workbenchExtraRoots, ...attachedFiles]
-    return { cwd: activeDir, chatCwd, roots, attachedFiles: [...new Set(attachedFiles)], project: p, pythonVenv: eff?.pythonVenv || p?.pythonVenv || null }
-  }
-  handle('workbench:list', arg => {
-    const { cwd, chatCwd, attachedFiles } = workbenchContext(arg)
-    const attached = attachedFiles.map(file => {
-      try {
-        const st = fs.statSync(file)
-        return { path: file, rel: path.basename(file), name: path.basename(file), ext: path.extname(file).toLowerCase(), kind: Workbench.classifyKind(file), bytes: st.size, mtimeMs: st.mtimeMs, attached: true }
-      } catch { return null }
-    }).filter(Boolean)
-    return { cwd, chatCwd, files: Workbench.listWorkspaceFiles(cwd), attached }
-  })
-  handle('workbench:pickFolder', async () => {
-    const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] })
-    if (r.canceled || !r.filePaths[0]) return null
-    const folder = r.filePaths[0]
-    workbenchExtraRoots.add(folder)
-    return { folder, files: Workbench.listWorkspaceFiles(folder) }
-  })
-  handle('workbench:pickFile', async arg => {
-    const ctx = workbenchContext(arg)
-    const r = await dialog.showOpenDialog(win, {
-      defaultPath: fs.existsSync(ctx.cwd) ? ctx.cwd : os.homedir(),
-      properties: ['openFile'],
-      filters: [
-        { name: 'Scripts, Data, Docs, Slides & PDFs', extensions: ['py', 'r', 'R', 'js', 'ts', 'md', 'txt', 'json', 'yaml', 'yml', 'sql', 'csv', 'tsv', 'xlsx', 'docx', 'pptx', 'pdf', 'png', 'jpg', 'jpeg', 'svg', 'webp'] },
-        { name: 'All files', extensions: ['*'] },
-      ],
-    })
-    if (r.canceled || !r.filePaths[0]) return null
-    const file = r.filePaths[0]
-    workbenchExtraRoots.add(file)
-    workbenchExtraRoots.add(path.dirname(file))
-    return Workbench.readWorkbenchFile([...ctx.roots, file, path.dirname(file)], file)
-  })
-  handle('workbench:openExternalPath', arg => {
-    const file = String(arg?.file || '')
-    if (!file || !path.isAbsolute(file) || !fs.existsSync(file)) throw new Error('File not found')
-    const st = fs.lstatSync(file)
-    if (!st.isFile() || st.isSymbolicLink()) throw new Error('Select a regular file')
-    workbenchExtraRoots.add(file)
-    workbenchExtraRoots.add(path.dirname(file))
-    const ctx = workbenchContext(arg)
-    return Workbench.readWorkbenchFile([...ctx.roots, file, path.dirname(file)], file)
-  })
-  handle('workbench:read', arg => {
-    const { roots } = workbenchContext(arg)
-    return Workbench.readWorkbenchFile(roots, arg.file)
-  })
-  handle('workbench:pdfText', async arg => {
-    const { roots } = workbenchContext(arg)
-    const { abs } = Workbench.resolveWorkspaceFile(roots, arg.file, { mustExist: true })
-    return { path: abs, text: await extractText(abs) }
-  })
-  handle('workbench:save', arg => {
-    const { roots } = workbenchContext(arg)
-    return Workbench.saveWorkbenchFile(roots, arg.file, arg.content, { expectedSha256: arg.expectedSha256 || null, force: !!arg.force })
-  })
-  handle('workbench:create', arg => {
-    const { cwd } = workbenchContext(arg)
-    workbenchExtraRoots.add(cwd)
-    return Workbench.createWorkbenchFile(cwd, arg.relPath, arg.initialContent || '')
-  })
-  handle('workbench:editDocx', arg => {
-    const { roots } = workbenchContext(arg)
-    const { abs } = Workbench.resolveWorkspaceFile(roots, arg.file, { mustExist: true })
-    const results = {}
-    if (Array.isArray(arg.replacements) && arg.replacements.length) results.replacements = editDocx(abs, arg.replacements)
-    if (Array.isArray(arg.operations) && arg.operations.length) results.structure = editDocxStructure(abs, arg.operations)
-    return { ...results, doc: Workbench.readWorkbenchFile(roots, abs) }
-  })
-  handle('workbench:redlineDocx', arg => {
-    const { roots } = workbenchContext(arg)
-    const { abs } = Workbench.resolveWorkspaceFile(roots, arg.file, { mustExist: true })
-    const res = applyDocxRedlines(abs, arg.edits, { author: arg.author || getSettings().displayName || 'Quorum' })
-    return { ...res, doc: Workbench.readWorkbenchFile(roots, abs) }
-  })
-  handle('workbench:commentDocx', arg => {
-    const { roots } = workbenchContext(arg)
-    const { abs } = Workbench.resolveWorkspaceFile(roots, arg.file, { mustExist: true })
-    const author = arg.author || getSettings().displayName || 'Quorum'
-    const res = addDocxComments(abs, arg.comments, { author, initials: author.slice(0, 2).toUpperCase() })
-    return { ...res, doc: Workbench.readWorkbenchFile(roots, abs) }
-  })
-  handle('workbench:diff', arg => {
-    const { roots } = workbenchContext(arg)
-    return Workbench.getFileDiff(roots, arg.file, arg.backupPath || null)
-  })
-  handle('workbench:revert', arg => {
-    const { roots } = workbenchContext(arg)
-    return Workbench.revertFileToBackup(roots, arg.file, arg.backupPath || null)
-  })
-  handle('workbench:saveXlsx', arg => {
-    const { roots } = workbenchContext(arg)
-    return Workbench.saveXlsxEdits(roots, arg.file, arg.sheetIndex || 0, arg.cellUpdates || [])
-  })
-  handle('workbench:tableStats', arg => {
-    return Workbench.summarizeTable(arg.headers || [], arg.rows || [])
-  })
-  handle('workbench:runScript', async arg => {
-    const { roots, pythonVenv } = workbenchContext(arg)
-    const { abs, root } = Workbench.resolveWorkspaceFile(roots, arg.file, { mustExist: true })
-    const key = arg.chatId || 'default'
-    if (workbenchRuns.has(key)) throw new Error('A workbench script is already running. Cancel it first.')
-    const ac = new AbortController()
-    workbenchRuns.set(key, ac)
-    try {
-      return await runScientificScript({
-        scriptPath: abs,
-        workspaceRoot: root,
-        projectVenv,
-        inputs: Array.isArray(arg.inputs) ? arg.inputs : [],
-        python: getSettings().pythonPath || 'python',
-        signal: ac.signal,
-      })
-    } finally { workbenchRuns.delete(key) }
-  })
-  handle('workbench:cancelScript', ({ chatId } = {}) => {
-    const ac = workbenchRuns.get(chatId || 'default')
-    if (!ac) return false
-    ac.abort()
-    return true
-  })
-  handle('rag:list', () => libraryStore().listCollections())
-  handle('rag:add', async ({ name, folder } = {}) => {
-    let dir = folder
-    if (!dir) {
-      const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] })
-      if (r.canceled || !r.filePaths[0]) return null
-      dir = r.filePaths[0]
-    }
-    return libraryStore().addCollection({ name, folder: dir })
-  })
-  handle('rag:remove', id => libraryStore().removeCollection(id))
-  handle('rag:index', async ({ id } = {}) => libraryStore().indexCollection(id, {
-    extractPdf: file => run(findPdftotext(), ['-layout', file, '-']),
-    onProgress: p => send('rag:progress', p),
-  }))
-  handle('rag:search', async ({ query, collectionIds, topK } = {}) => libraryStore().search(query, { collectionIds, topK }))
-  handle('citations:verify', async ({ text, chatId, projectId } = {}) => {
-    const c = chatId ? loadChat(chatId) : null
-    const eff = c ? effective(c) : null
-    const proj = eff?.project || getProject(projectId)
-    const privacy = effectivePrivacyPolicy(proj, getSettings())
-    return Citations.verifyCitationsInText(text, { privacyPolicy: privacy })
-  })
-  handle('citations:pubmed', async ({ query, maxResults, chatId, projectId } = {}) => {
-    const c = chatId ? loadChat(chatId) : null
-    const proj = c ? effective(c).project : getProject(projectId)
-    return Citations.searchPubMed(query, { maxResults, privacyPolicy: effectivePrivacyPolicy(proj, getSettings()) })
-  })
-  handle('citations:trials', async ({ query, maxResults, chatId, projectId } = {}) => {
-    const c = chatId ? loadChat(chatId) : null
-    const proj = c ? effective(c).project : getProject(projectId)
-    return Citations.searchClinicalTrials(query, { maxResults, privacyPolicy: effectivePrivacyPolicy(proj, getSettings()) })
-  })
-  handle('teaching:scanSyllabus', ({ file }) => Teaching.scanSyllabusDocx(file))
-  handle('teaching:applySyllabus', ({ file, replacements, structuralOperations }) => Teaching.applySyllabusRevisions(file, { replacements, structuralOperations }))
-  handle('teaching:gradeFolder', async ({ folder, rubricText, assignmentName, modelId, canvasCsvFile = null }) => {
-    await models()
-    const chosenId = modelId || autoRouterId()
-    const info = modelInfo(chosenId)
-    Teaching.assertLocalGradingModel(info)
-    const rubric = Teaching.parseRubric(rubricText)
-    let submissions = Teaching.discoverSubmissions(folder)
-    if (!submissions.length) throw new Error('No supported student submission files (.txt, .md, .docx, .pdf) were found in that folder')
-    let canvasGradebook = null
-    if (canvasCsvFile && fs.existsSync(canvasCsvFile)) {
-      canvasGradebook = Teaching.parseCanvasGradebook(fs.readFileSync(canvasCsvFile, 'utf8'))
-      submissions = Teaching.matchSubmissionsToCanvas(canvasGradebook, submissions)
-    }
-    const results = []
-    for (let idx = 0; idx < submissions.length; idx++) {
-      const sub = submissions[idx]
-      send('teaching:progress', { current: idx + 1, total: submissions.length, studentId: sub.canvasStudent?.student || sub.studentId })
-      const text = await extractText(sub.path)
-      const prompt = Teaching.buildGradingPrompt({ assignmentName, rubric, submissionText: text, studentId: sub.studentId })
-      const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], ctx: Math.max(info.ctx || 0, 16384), think: false, format: Teaching.GRADING_SCHEMA, onText: () => {} })
-      let parsed = {}
-      try { parsed = JSON.parse(String(r.text || '').trim().replace(/^```(?:json)?|```$/g, '')) } catch {}
-      const rec = Teaching.validateGradingRecord(rubric, parsed, sub)
-      results.push({ ...rec, filePath: sub.path, canvasStudent: sub.canvasStudent || null, matchedCanvas: !!sub.matched })
-    }
-    const packet = Teaching.exportGradingPacket(folder, { assignmentName, modelId: info.id, rubric, results })
-    return { ...packet, results, rubric, canvasMatchedCount: results.filter(r => r.matchedCanvas).length }
-  })
-  handle('teaching:pickCanvasCsv', async () => {
-    const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Canvas Gradebook CSV', extensions: ['csv'] }] })
-    if (r.canceled || !r.filePaths[0]) return null
-    const file = r.filePaths[0]
-    const parsed = Teaching.parseCanvasGradebook(fs.readFileSync(file, 'utf8'))
-    return { file, headers: parsed.headers, assignmentColumns: parsed.assignmentColumns, studentCount: parsed.students.length }
-  })
-  handle('teaching:exportCanvasCsv', ({ canvasCsvFile, outputDir, assignmentColumn, approvedScores }) => {
-    const gb = Teaching.parseCanvasGradebook(fs.readFileSync(canvasCsvFile, 'utf8'))
-    return Teaching.exportCanvasGradebookCsv(outputDir || path.dirname(canvasCsvFile), { gradebook: gb, assignmentColumn, approvedScores })
-  })
-  handle('teaching:annotateDocx', ({ file, record }) => Teaching.annotateStudentDocxFeedback(file, record, { author: getSettings().displayName || 'Instructor' }))
-  handle('teaching:generateExam', async ({ title, topic, objectives, mcqCount = 6, shortCount = 2, vignetteCount = 2, collectionIds = null, outputDir, modelId }) => {
-    await models()
-    const chosenId = modelId || autoRouterId()
-    const info = modelInfo(chosenId)
-    if (!info || info.kind !== 'ollama') throw new Error('Select a local Ollama model for exam generation')
-    let sourceExcerpts = ''
-    if (topic) {
-      const searchRes = await libraryStore().search(`${title || ''} ${topic} ${objectives || ''}`, { collectionIds, topK: 6 })
-      if (searchRes.results?.length) sourceExcerpts = searchRes.results.map(r => `[${r.fileName} (${r.locator})]\n${r.text}`).join('\n\n')
-    }
-    const prompt = Teaching.buildExamPrompt({ title, topic, objectives, mcqCount, shortCount, vignetteCount, sourceExcerpts })
-    const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], ctx: Math.max(info.ctx || 0, 16384), think: false, format: Teaching.EXAM_SCHEMA, onText: () => {} })
-    let parsed = {}
-    try { parsed = JSON.parse(String(r.text || '').trim().replace(/^```(?:json)?|```$/g, '')) } catch {}
-    const bank = Teaching.validateQuestionBank(parsed, title || topic)
-    if (!bank.questions.length) throw new Error('Model returned no valid exam questions; try refining the topic or objectives.')
-    const dir = outputDir || getSettings().defaultCwd
-    const qtiPath = path.join(dir, `${String(bank.title).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'exam'}-canvas-qti-${Date.now()}.zip`)
-    const qti = Teaching.exportQtiZip(qtiPath, bank)
-    const docx = await Teaching.exportExamDocxPair(dir, bank)
-    return { bank, qti, docx, groundedChunks: sourceExcerpts ? 6 : 0 }
-  })
-  handle('teaching:pickSlides', async () => {
-    const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Lecture Slides (PPTX or PDF)', extensions: ['pptx', 'pdf'] }] })
-    return r.canceled ? null : r.filePaths[0]
-  })
-  handle('teaching:studyGuide', async ({ file, objectives = '', outputDir, modelId }) => {
-    await models()
-    const chosenId = modelId || autoRouterId()
-    const info = modelInfo(chosenId)
-    if (!info || info.kind !== 'ollama') throw new Error('Select a local Ollama model for study guide generation')
-    const mat = await Teaching.extractSlideMaterial(file, { extractPdf: f => run(findPdftotext(), ['-layout', f, '-']) })
-    const prompt = Teaching.buildStudyGuidePrompt({ title: mat.title, slideText: mat.text, objectives })
-    const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], ctx: Math.max(info.ctx || 0, 16384), think: false, onText: () => {} })
-    const exported = await Teaching.exportStudyGuideDocx(outputDir || path.dirname(file), { title: mat.title, markdown: r.text })
-    return { ...exported, slideCount: mat.slideCount, title: mat.title, markdown: r.text }
-  })
-  handle('notes:detectWhisper', ({ projectId } = {}) => {
-    const p = getProject(projectId)
-    return Notes.detectLocalWhisper({ python: getSettings().pythonPath || 'python', projectVenv: p?.pythonVenv || null, workspaceRoot: p?.cwd || getSettings().defaultCwd })
-  })
-  handle('notes:transcribeAudio', async ({ base64, mimeType, title, model = 'base', projectId } = {}) => {
-    const p = getProject(projectId)
-    const saved = Notes.saveRecordedAudio(path.join(USER(), 'recordings'), { base64, mimeType, title })
-    const result = await Notes.transcribeAudioLocal(saved.path, { python: getSettings().pythonPath || 'python', projectVenv: p?.pythonVenv || null, workspaceRoot: p?.cwd || getSettings().defaultCwd, model })
-    return { ...result, audioPath: saved.path }
-  })
-  handle('notes:summarizeAndSave', async ({ title, transcript, mode = 'meeting', tags = [], links = [], project = '', saveToObsidian = true, subfolder = null, modelId = null } = {}) => {
-    await models()
-    const chosenId = modelId || autoRouterId()
-    const info = modelInfo(chosenId)
-    let summary = String(transcript || '').trim()
-    if (info && info.kind === 'ollama' && summary) {
-      const prompt = Notes.buildNoteSummaryPrompt({ title, transcript: summary, mode })
-      const r = await B.runOllama({ model: info.model, turns: [{ role: 'user', content: prompt }], ctx: Math.max(info.ctx || 0, 16384), think: false, onText: () => {} })
-      if (r.text?.trim()) summary = `${r.text.trim()}\n\n<details><summary>Raw Transcript</summary>\n\n${String(transcript || '').trim()}\n\n</details>`
-    }
-    let obsidian = null
-    if (saveToObsidian) {
-      const s = getSettings()
-      const vault = s.obsidianVault || Notes.detectDefaultObsidianVault()
-      obsidian = Notes.saveObsidianNote(vault, {
-        subfolder: subfolder || s.obsidianSubfolder || 'Quorum Notes',
-        title: title || 'Recorded Note',
-        body: summary,
-        tags: ['voice-note', mode, ...(tags || [])],
-        project,
-        source: 'quorum-recorder',
-        links,
-      })
-    }
-    return { summary, obsidian }
-  })
-  handle('obsidian:saveNote', ({ title, body, tags = [], links = [], project = '', source = 'quorum', subfolder = null } = {}) => {
-    const s = getSettings()
-    const vault = s.obsidianVault || Notes.detectDefaultObsidianVault()
-    return Notes.saveObsidianNote(vault, { subfolder: subfolder || s.obsidianSubfolder || 'Quorum Notes', title, body, tags, project, source, links })
-  })
+  require('./ipc/workbench')(handle, host)
+  require('./ipc/library')(handle, host)
+  require('./ipc/teaching')(handle, host)
   handle('deck:info', () => { const s = getSettings(); return { ...S.status(s), templates: S.listTemplates(), arcs: S.listArcs(s) } })
   handle('deck:addTemplate', async ({ file, name }) => S.addTemplate(getSettings(), file, name))
   handle('deck:build', arg => buildDeck(arg).catch(e => { send('app:error', e.message); return false }))
@@ -2131,12 +1042,14 @@ app.whenReady().then(() => {
   handle('dialog:pickTeachingFiles', async kind => {
     const folders = {
       books: path.join(os.homedir(), 'Box', 'Books'),
-      course: path.join(os.homedir(), 'Box', 'Teaching', 'Biol 2420 - Human Phys', 'Book Slides and Resources'),
+      course: getSettings().courseFolder || os.homedir(), // the last folder course files were chosen from
     }
     const folder = folders[kind]
     if (!folder) return []
     const r = await dialog.showOpenDialog(win, { defaultPath: fs.existsSync(folder) ? folder : os.homedir(), properties: ['openFile', 'multiSelections'], filters: [{ name: 'PDF textbooks and resources', extensions: ['pdf'] }] })
-    return r.canceled ? [] : r.filePaths
+    if (r.canceled || !r.filePaths.length) return []
+    if (kind === 'course') setSettings({ courseFolder: path.dirname(r.filePaths[0]) })
+    return r.filePaths
   })
   handle('dialog:pickFolder', async () => {
     const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] })

@@ -43,7 +43,7 @@ function makeAgent(spec) {
   })
 }
 
-// Streamlined 10-agent personal roster tailored to Clinical Development (wearables), Academic Research, Software/Tooling, and Physiology Education.
+// Streamlined 12-agent personal roster tailored to Clinical Development (wearables), Academic Research, Horizon Scanning, Software/Tooling, Course Development, and FERPA-Protected Grading.
 const AGENTS = Object.freeze([
   makeAgent({
     id: 'orchestrator',
@@ -116,14 +116,27 @@ const AGENTS = Object.freeze([
     id: 'literature-researcher',
     name: 'Literature researcher',
     role: 'Synthesize traceable scientific evidence and verify citations without fabricating references.',
-    instructions: 'Synthesize evidence strictly from retrieved or supplied literature. Never fabricate citations, DOIs, sample sizes, or findings. Clearly separate direct evidence from inference.',
+    instructions: 'Synthesize evidence strictly from retrieved or supplied literature. Never fabricate citations, DOIs, sample sizes, or findings. Clearly separate direct evidence from inference, and verify identifiers with verify_citations before finalizing.',
     capabilities: ['research', 'synthesis'],
     preferredTier: 'local-strong',
-    allowedTools: ['list_files', 'read_file', 'search_files', 'web_search', 'fetch_url', 'zenodo_search', 'read_skill_resource'],
+    allowedTools: ['list_files', 'read_file', 'search_files', 'search_library', 'search_research_horizon', 'search_pubmed', 'search_openalex', 'search_preprints', 'search_clinical_trials', 'verify_citations', 'web_search', 'fetch_url', 'zenodo_search', 'read_skill_resource'],
     skills: ['cite-check'],
     ioContract: { inputs: ['query', 'sources'], outputs: ['evidence-summary'], validationChecks: ['non-empty'] },
     reviewPolicy: { riskLevel: 'medium', independentReview: true, humanApprovalRequired: false },
     defaultBudget: { maxCalls: 8, maxCloudCalls: 2 },
+  }),
+  makeAgent({
+    id: 'research-horizon',
+    name: 'Research horizon scout',
+    role: 'Scan a defined timeline (past week, month, or year) across PubMed, OpenAlex, bioRxiv/medRxiv, and ClinicalTrials.gov to synthesize novel findings, methodological shifts, and trial signals.',
+    instructions: 'Produce a direct, high-signal Research Advances Brief across the requested timeframe rather than an exhaustive traditional literature review. Prioritize genuinely novel findings, methodological/sensor shifts, clinical trial updates or posted results, and null/contradictory studies. Use search_research_horizon (or source-specific date-filtered tools) to pull abstracts before synthesizing, and check search_library when helpful to highlight what is new relative to the user’s existing notes. Report sample sizes, populations, and quantitative outcomes strictly from retrieved abstracts—never infer unstated results from titles alone. Clearly separate peer-reviewed publications from unrefereed preprints, include exact PMID, DOI, or NCT identifiers for every cited item, and verify references with verify_citations.',
+    capabilities: ['research', 'horizon-scanning', 'synthesis'],
+    preferredTier: 'local-strong',
+    allowedTools: ['list_files', 'read_file', 'search_files', 'search_library', 'search_research_horizon', 'search_pubmed', 'search_openalex', 'search_preprints', 'search_clinical_trials', 'verify_citations', 'web_search', 'fetch_url', 'zenodo_search', 'read_skill_resource'],
+    skills: ['research-horizon', 'cite-check'],
+    ioContract: { inputs: ['topic', 'timeframe', 'corpus'], outputs: ['advances-brief', 'bibtex'], validationChecks: ['non-empty', 'citation-traceability'] },
+    reviewPolicy: { riskLevel: 'low', independentReview: false, humanApprovalRequired: false },
+    defaultBudget: { maxCalls: 6, maxCloudCalls: 1 },
   }),
   makeAgent({
     id: 'scientific-writer',
@@ -154,29 +167,44 @@ const AGENTS = Object.freeze([
   makeAgent({
     id: 'presentation-specialist',
     name: 'Presentation designer',
-    role: 'Build evidence-linked storyboards, speaker notes, executive talks, and lecture decks.',
-    instructions: 'Structure clear visual presentations grounded in supplied evidence. Avoid unreplaced placeholders and validate finished slides against deck checks.',
+    role: 'Build evidence-linked storyboards, speaker notes, executive talks, and stylus-friendly lecture decks with unified light-theme anima-pub figures.',
+    instructions: 'Structure uncluttered, visually coherent presentations grounded in supplied evidence. Always inspect existing templates/sources and ask clarifying questions before building. Clone the user’s canonical slide master (never scripted 2-layout shells), reserve clean white canvas space for live stylus annotation, author unified light-theme anima-pub figures (visually verified at 300 DPI before embedding), put full spoken explanations and Stylus Prompts in Speaker Notes, and validate finished slides against deck checks with zero unreplaced placeholders.',
     capabilities: ['presentations', 'documents'],
     preferredTier: 'local-strong',
     allowedTools: ['list_files', 'read_file', 'search_files', 'write_file', 'edit_file', 'run_command', 'read_skill_resource'],
-    skills: ['deck-prep'],
+    skills: ['deck-prep', 'anima-slide-craft', 'anima', 'physiology-physics-first'],
     permissions: { minimumLevel: 'figures', requiresCommandExecution: true },
     ioContract: { inputs: ['source-material', 'template'], outputs: ['storyboard', 'pptx'], validationChecks: ['non-empty', 'no-unresolved-placeholders'] },
     reviewPolicy: { riskLevel: 'low', independentReview: false, humanApprovalRequired: false },
     defaultBudget: { maxCalls: 8, maxCloudCalls: 2 },
   }),
   makeAgent({
-    id: 'educator',
-    name: 'Physiology educator & grader',
-    role: 'Revise syllabi, create physiology lectures/study guides/exams, and run strictly local-only rubric-assisted grading.',
-    instructions: 'Develop accurate, accessible university physiology instructional materials, revise Word syllabi while preserving formatting, and draft rubric-aligned student feedback strictly locally. Never send student work to cloud models and always keep consequential grading under instructor review.',
-    capabilities: ['education', 'assessment', 'writing', 'documents', 'templates'],
+    id: 'course-developer',
+    name: 'Course & material developer',
+    role: 'Design and update non-PII university physiology syllabi, Case Sprint sessions, rubrics, study guides, polls, and Canvas QTI/IMSCC packages.',
+    instructions: 'Develop accurate, accessible university physiology instructional materials grounded in physics-first, anti-teleological reasoning (explain mechanisms via thermodynamic gradients, 310 K thermal motion, and local physical stimuli—never teleological "wants" or "designed to" framing). Revise Word syllabi and rubrics while preserving formatting, build Case Sprint discussion decks, poll questions, Packback prompts, TA cheat sheets, and Canvas QTI/IMSCC course packages. NEVER process identifiable student records or student submissions with this agent—route all student work to the local-only grader agent.',
+    capabilities: ['education', 'curriculum', 'writing', 'documents', 'templates', 'presentations', 'tooling'],
+    preferredTier: 'local-strong',
+    escalationPolicy: { allowCloud: true, maxRetries: 1, escalateOnValidationFail: true },
+    allowedTools: ['list_files', 'read_file', 'search_files', 'search_library', 'list_templates', 'populate_template', 'create_word_document', 'edit_word_document', 'edit_word_structure', 'write_file', 'edit_file', 'run_command', 'read_skill_resource'],
+    skills: ['physiology-physics-first', 'anima-slide-craft', 'deck-prep'],
+    permissions: { minimumLevel: 'figures', requiresCommandExecution: true },
+    ioContract: { inputs: ['learning-objectives', 'syllabus', 'rubric', 'slides'], outputs: ['instructional-material', 'docx', 'pptx', 'qti'], validationChecks: ['non-empty', 'no-unresolved-placeholders'] },
+    reviewPolicy: { riskLevel: 'medium', independentReview: false, humanApprovalRequired: false },
+    defaultBudget: { maxCalls: 10, maxCloudCalls: 2 },
+  }),
+  makeAgent({
+    id: 'grader',
+    name: 'Student grading & FERPA review',
+    role: 'Run strictly local-only rubric-assisted student grading, calibration checks, and TA review feedback under FERPA guardrails.',
+    instructions: 'Draft rubric-aligned scores, evidence quotes, and instructor flags for student submissions strictly locally on this computer. Never send student names, IDs, or responses to cloud models or web tools. Apply exact instructor rules (content over spelling unless meaning changes, Full/Half/Zero criterion steps, and minimum effort floor when configured). Always keep consequential grading under instructor/TA review and final approval.',
+    capabilities: ['grading', 'assessment', 'ferpa', 'review'],
     preferredTier: 'local-strong',
     escalationPolicy: { allowCloud: false, maxRetries: 1, escalateOnValidationFail: false },
-    allowedTools: ['list_files', 'read_file', 'search_files', 'list_templates', 'populate_template', 'create_word_document', 'edit_word_document', 'edit_word_structure'],
-    skills: [],
-    ioContract: { inputs: ['learning-objectives', 'syllabus', 'rubric'], outputs: ['instructional-material', 'docx', 'grading-packet'], validationChecks: ['non-empty', 'no-unresolved-placeholders'] },
-    reviewPolicy: { riskLevel: 'high', independentReview: false, humanApprovalRequired: true, approvalReason: 'Consequential student grading and exams require instructor review and final approval.' },
+    allowedTools: ['list_files', 'read_file', 'search_files', 'read_skill_resource'],
+    skills: ['physiology-physics-first'],
+    ioContract: { inputs: ['rubric', 'student-submissions', 'calibration-bank'], outputs: ['grading-packet', 'calibration-report'], validationChecks: ['non-empty'] },
+    reviewPolicy: { riskLevel: 'high', independentReview: false, humanApprovalRequired: true, approvalReason: 'Consequential student grading and feedback require instructor or TA review and final approval.' },
     defaultBudget: { maxCalls: 6, maxCloudCalls: 0 },
   }),
 ])
@@ -188,7 +216,8 @@ const AGENT_ALIASES = Object.freeze({
   'grant-compliance': 'scientific-reviewer',
   'quality-reviewer': 'scientific-reviewer',
   'document-specialist': 'scientific-writer',
-  'assessment-specialist': 'educator',
+  'educator': 'course-developer',
+  'assessment-specialist': 'grader',
 })
 
 const BY_ID = new Map(AGENTS.map(agent => [agent.id, agent]))
@@ -281,8 +310,10 @@ function listAgents({ overrides = null, project = null } = {}) {
 
 function agentForSkill(skill, opts = {}) {
   const name = String(skill?.name || '').toLowerCase()
+  if (/horizon|research-pulse|literature-scout/.test(name)) return getAgent('research-horizon', opts)
   if (/irb|consent/.test(name)) return getAgent('regulatory-documentation', opts)
-  if (/deck|slide|presentation/.test(name)) return getAgent('presentation-specialist', opts)
+  if (/anima|deck|slide|presentation/.test(name)) return getAgent('presentation-specialist', opts)
+  if (/physiology|teaching|lecture|educat/.test(name)) return getAgent('educator', opts)
   if (/manuscript|writing/.test(name)) return getAgent('scientific-writer', opts)
   if (/nih|grant|cite|review|lgtm/.test(name)) return getAgent('scientific-reviewer', opts)
   if (/respirometry|analysis|data|simulat/.test(name)) return getAgent('biostatistician', opts)
@@ -311,6 +342,14 @@ function validateAgentOutput(agent, { text = '', artifacts = [], tools = [] } = 
   }
   if (checks.includes('verified-computation') && /\b(p\s*[<=>]\s*0?\.\d+|t\s*=\s*-?\d|r\s*=\s*-?\d|power\s*=\s*0?\.\d)/i.test(String(text || '')) && !tools.some(t => /scientific|python|rscript|Ran /i.test(String(t)))) {
     issues.push('Statistical results were reported without an executed computation tool record.')
+  }
+  if (checks.includes('citation-traceability')) {
+    const body = String(text || '')
+    const hasTraceableId = /\b(10\.\d{4,9}\/[-._;()/:A-Za-z0-9]+|PMID\s*[:#]?\s*\d{5,9}|NCT\d{8})\b/i.test(body)
+    const statesEmpty = /\b(no (?:relevant )?(?:articles|papers|studies|preprints|trials|results) (?:were )?found|none found in this window)\b/i.test(body)
+    if (body.length > 250 && !hasTraceableId && !statesEmpty) {
+      issues.push('Research synthesis did not include any traceable DOI, PMID, or NCT identifier.')
+    }
   }
   return {
     passed: issues.length === 0,

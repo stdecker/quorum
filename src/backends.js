@@ -109,9 +109,10 @@ async function deleteModel(name) {
 
 // ---------- skills (read from your Claude skills folder) ----------
 const SKILLS_DIR = path.join(HOME, '.claude', 'skills')
+const BUILTIN_SKILLS_DIR = path.join(__dirname, 'builtin-skills')
 function listSkills({ userDataDir } = {}) {
   const manager = userDataDir ? new SkillManager(userDataDir) : null
-  return listAvailableSkills({ roots: [SKILLS_DIR], manager })
+  return listAvailableSkills({ roots: [BUILTIN_SKILLS_DIR, SKILLS_DIR], builtinRoots: [BUILTIN_SKILLS_DIR], manager })
 }
 function skillText(name, { userDataDir } = {}) {
   const manager = userDataDir ? new SkillManager(userDataDir) : null
@@ -201,7 +202,8 @@ function terminateTree(child) {
   try { child.kill('SIGTERM') } catch { try { child.kill() } catch {} }
 }
 
-function runProcess(cmd, args, { cwd, stdin, onLine, signal, env }) {
+// onAlive: called for any output at all, so a caller can tell a busy program from a hung one.
+function runProcess(cmd, args, { cwd, stdin, onLine, onAlive, signal, env }) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { cwd, env: backendEnv(process.env, env), windowsHide: true })
     let out = ''
@@ -213,6 +215,7 @@ function runProcess(cmd, args, { cwd, stdin, onLine, signal, env }) {
     child.stdout.setEncoding('utf8')
     child.stderr.setEncoding('utf8')
     child.stdout.on('data', chunk => {
+      onAlive?.()
       out += chunk
       if (!onLine) return
       buf += chunk
@@ -223,7 +226,8 @@ function runProcess(cmd, args, { cwd, stdin, onLine, signal, env }) {
         onLine(line)
       }
     })
-    child.stderr.on('data', chunk => { err += chunk })
+    child.stderr.on('data', chunk => { onAlive?.(); err += chunk })
+    child.stdin.on('error', () => {}) // the program quit before reading its input; 'close' reports why
     child.on('error', e => reject(new Error(`Could not start ${path.basename(cmd)}: ${e.message}`)))
     child.on('close', code => {
       signal?.removeEventListener('abort', abort)
@@ -243,18 +247,26 @@ function transcriptOf(turns, system) {
     '\n\nAnswer the last User message.'
 }
 
+const IMAGE_TOKENS = 1200 // rough cost of one attached image
 const CTX_BUCKETS = [4096, 8192, 16384, 32768, 65536, 131072]
 function computeAdaptiveCtx(messages, tools, maxCtx = 32768) {
   const cap = Math.max(4096, Number(maxCtx) || 32768)
   const msgChars = (messages || []).reduce((n, m) => n + (m.content?.length || 0) + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0), 0)
   const toolChars = tools?.defs ? JSON.stringify(tools.defs).length : 0
-  const estimatedTokens = Math.ceil((msgChars + toolChars) / 3.5) + 2048
+  const images = (messages || []).reduce((n, m) => n + (m.images?.length || 0), 0)
+  const estimatedTokens = Math.ceil((msgChars + toolChars) / 3.5) + images * IMAGE_TOKENS + 2048
   const bucket = CTX_BUCKETS.find(b => b >= estimatedTokens) || cap
   return Math.min(cap, bucket)
 }
 
+// Keeps reporting progress while a slow tool (a script, a download) runs.
+async function whileAlive(promise, onAlive) {
+  const timer = setInterval(onAlive, 10_000)
+  try { return await promise } finally { clearInterval(timer) }
+}
+
 // turns: [{ role, content, images?: [absolute paths] }]
-async function runOllama({ model, turns, system, ctx, think, format, tools, keepAlive, onText, onActivity = () => {}, signal }) {
+async function runOllama({ model, turns, system, ctx, think, format, tools, keepAlive, onText, onActivity = () => {}, onAlive = () => {}, signal }) {
   const messages = []
   if (system) messages.push({ role: 'system', content: system })
   for (const t of turns) {
@@ -266,6 +278,7 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, keep
   const usage = { promptTokens: 0, completionTokens: 0 }
   const seen = new Map() // call signature -> times run
   let stuck = false, nudged = false
+  let minCtx = 0, partial = '' // set when an answer ran out of room and is being written again with more
   // Keep the conversation inside the model's memory: past this, the oldest tool output is dropped.
   const budget = Math.round((ctx || 8192) * 2.6)
   const size = () => messages.reduce((n, m) => n + (m.content?.length || 0) + JSON.stringify(m.tool_calls || '').length, 0)
@@ -280,7 +293,7 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, keep
   for (let round = 0; ; round++) {
     const toolsNow = tools && round < 15 && !stuck
     trim()
-    const effectiveCtx = computeAdaptiveCtx(messages, toolsNow ? tools : null, ctx || 32768)
+    const effectiveCtx = Math.max(minCtx, computeAdaptiveCtx(messages, toolsNow ? tools : null, ctx || 32768))
     let res
     try {
       res = await fetch(`${OLLAMA}/api/chat`, {
@@ -297,12 +310,13 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, keep
     if (!res.ok) throw new Error(`Ollama answered ${res.status}: ${(await res.text()).slice(0, 300)}`)
     const reader = res.body.getReader()
     const dec = new TextDecoder()
-    let buf = '', text = ''
+    let buf = '', text = '', full = false
     const calls = []
     try {
       for (;;) {
         const { value, done } = await reader.read()
         if (done) break
+        onAlive()
         buf += dec.decode(value, { stream: true })
         let nl
         while ((nl = buf.indexOf('\n')) >= 0) {
@@ -312,18 +326,23 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, keep
           const o = JSON.parse(line)
           if (o.error) throw new Error(`Ollama: ${o.error}`)
           if (o.done) {
+            full = o.done_reason === 'length'
             usage.promptTokens += Number(o.prompt_eval_count || 0)
             usage.completionTokens += Number(o.eval_count || 0)
           }
           if (o.message?.tool_calls?.length) calls.push(...o.message.tool_calls)
           const piece = o.message?.content ?? ''
-          if (piece) { text += piece; onText(tidy(shown + text)) }
+          if (piece) { text += piece; if (text.length >= partial.length) onText(tidy(shown + text)) }
         }
       }
     } catch (e) {
-      if (signal?.aborted) return { text: shown + text, aborted: true, usage: { ...usage, providerReported: usage.promptTokens + usage.completionTokens > 0 } }
+      if (signal?.aborted) return { text: shown + (text.length >= partial.length ? text : partial), aborted: true, usage: { ...usage, providerReported: usage.promptTokens + usage.completionTokens > 0 } }
       throw e
     }
+    // The memory window filled up before the answer ended: write it again with the model's full window.
+    const maxCtx = Math.max(4096, Number(ctx) || 32768)
+    if (full && effectiveCtx < maxCtx) { minCtx = maxCtx; partial = text; round--; continue }
+    partial = ''
     // A model that announces it will look at something and then stops gets one push to actually do it.
     if (!calls.length && toolsNow && !nudged && /\b(I will|I'll|Let me|I am going to|I'm going to)\b[^.]{0,160}\b(start|begin|look|explor|read|list|check|examin|search|open|inspect|review|analy)/i.test(text.slice(-400))) {
       nudged = true
@@ -331,7 +350,7 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, keep
       if (text.trim()) shown += text.trim() + '\n\n'
       continue
     }
-    if (!calls.length || !toolsNow) return { text: tidy(shown + text), usage: { ...usage, providerReported: usage.promptTokens + usage.completionTokens > 0 } }
+    if (!calls.length || !toolsNow) return { text: tidy(shown + text), ...(full ? { truncated: true } : {}), usage: { ...usage, providerReported: usage.promptTokens + usage.completionTokens > 0 } }
     messages.push({ role: 'assistant', content: text, tool_calls: calls })
     if (text.trim()) shown += text.trim() + '\n\n'
     for (const c of calls) {
@@ -342,7 +361,7 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, keep
       const sig = name + JSON.stringify(args)
       const n = (seen.get(sig) || 0) + 1; seen.set(sig, n)
       if (n >= 3) stuck = true
-      const out = n > 1 ? `You already ran ${name} with these arguments. Don't repeat it. Use what you have, or tell the user what you couldn't do.` : (onActivity(tools.describe(name, args)), await tools.call(name, args))
+      const out = n > 1 ? `You already ran ${name} with these arguments. Don't repeat it. Use what you have, or tell the user what you couldn't do.` : (onActivity(tools.describe(name, args)), await whileAlive(tools.call(name, args), onAlive))
       if (signal?.aborted) return { text: shown, aborted: true, usage: { ...usage, providerReported: usage.promptTokens + usage.completionTokens > 0 } }
       messages.push({ role: 'tool', content: out.slice(0, Math.max(6000, Math.round(budget / 3))), tool_name: name, sig })
     }
@@ -351,7 +370,7 @@ async function runOllama({ model, turns, system, ctx, think, format, tools, keep
 
 // Claude Code headless: loads CLAUDE.md, skills, plugins and MCP servers like a normal session.
 // level: { full } or { commands: ['node', ...] } from the permission levels in Settings. connectors: see connectorRules.
-async function runClaude({ model, prompt, sessionId, cwd, extraDirs = [], level, connectors = null, system, onText, onActivity, onFile, signal }) {
+async function runClaude({ model, prompt, sessionId, cwd, extraDirs = [], level, connectors = null, system, onText, onActivity, onFile, onAlive, signal }) {
   level = level || { commands: [] }
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--model', model]
   for (const d of extraDirs) args.push('--add-dir', d)
@@ -371,7 +390,7 @@ async function runClaude({ model, prompt, sessionId, cwd, extraDirs = [], level,
   let cost = null
   let errorText = null
   const r = await runProcess(claudePath(), args, {
-    cwd, stdin: prompt, signal,
+    cwd, stdin: prompt, signal, onAlive,
     onLine: line => {
       let o
       try { o = JSON.parse(line) } catch { return }
@@ -438,11 +457,11 @@ function buildCliSpec({ kind, folder, extraDirs = [], level, images = [], userDa
 }
 
 // folder: when set, the CLI works in the chat's folder at the chat's permission level; otherwise read-only in an empty folder.
-async function runCli({ kind, turns, system, images, onText, signal, userData, folder, extraDirs = [], level }) {
+async function runCli({ kind, turns, system, images, onText, onAlive, signal, userData, folder, extraDirs = [], level }) {
   const spec = buildCliSpec({ kind, folder, extraDirs, level, images, userData })
   let text = ''
   const r = await runProcess(spec.cmd, spec.args, {
-    cwd: spec.cwd, stdin: transcriptOf(turns, system), signal,
+    cwd: spec.cwd, stdin: transcriptOf(turns, system), signal, onAlive,
     onLine: line => {
       if (kind === 'gemini' && /^(Warning: 256-color|Ripgrep is not available)/.test(line)) return
       text += (text ? '\n' : '') + line

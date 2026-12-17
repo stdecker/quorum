@@ -122,3 +122,19 @@ test('text edits use verified backups and replacement requires explicit overwrit
   assert.equal(fs.readFileSync(path.join(root, 'report.md'), 'utf8'), 'edited')
   assert.doesNotMatch(await tools.call('list_files', {}), /\.quorum-backups/)
 })
+
+test('research horizon tools are gated on web access and local-only privacy policy', async t => {
+  const { root } = fixture(t)
+  const offline = makeTools({ root, level: { commands: [] }, web: false })
+  assert.equal(offline.defs.some(d => d.function.name === 'search_research_horizon'), false)
+  assert.equal(offline.defs.some(d => d.function.name === 'search_openalex'), false)
+  assert.equal(offline.defs.some(d => d.function.name === 'search_preprints'), false)
+
+  const online = makeTools({ root, level: { commands: [] }, web: true, privacyPolicy: 'local-only' })
+  assert.equal(online.defs.some(d => d.function.name === 'search_research_horizon'), true)
+  assert.equal(online.defs.some(d => d.function.name === 'search_openalex'), true)
+  assert.equal(online.defs.some(d => d.function.name === 'search_preprints'), true)
+  assert.match(await online.call('search_research_horizon', { topic: 'wearable SpO2', timeframe: '30d' }), /local-only privacy/i)
+  assert.match(await online.call('search_openalex', { query: 'wearable SpO2' }), /local-only privacy/i)
+  assert.match(await online.call('search_preprints', { query: 'wearable SpO2' }), /local-only privacy/i)
+})

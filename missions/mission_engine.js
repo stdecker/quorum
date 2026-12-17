@@ -44,6 +44,19 @@ class MissionEngine {
     this.active = new Map()
     fs.mkdirSync(this.missionsDir, { recursive: true })
     fs.mkdirSync(this.runsDir, { recursive: true })
+    this.recoverInterrupted()
+  }
+
+  // A run still marked as running when the app starts was cut off when it closed: pause it so it can be resumed.
+  recoverInterrupted() {
+    for (const name of fs.readdirSync(this.runsDir).filter(n => n.endsWith('.json'))) {
+      const file = path.join(this.runsDir, name)
+      try {
+        const run = JSON.parse(fs.readFileSync(file, 'utf8'))
+        if (!['running', 'queued'].includes(run.status)) continue
+        fs.writeFileSync(file, JSON.stringify({ ...run, status: 'paused', error: 'Interrupted when Quorum closed.' }, null, 2))
+      } catch {}
+    }
   }
 
   listMissions() {
@@ -92,6 +105,7 @@ class MissionEngine {
       domain: String(definition.domain || 'general').slice(0, 40),
       ...(definition.privacyLock ? { privacyLock: String(definition.privacyLock) } : {}),
       ...(definition.supportsTemplate ? { supportsTemplate: true } : {}),
+      ...(definition.supportsHorizon ? { supportsHorizon: true } : {}),
       steps: definition.steps,
     }
     const missionPath = path.join(this.missionsDir, `${missionName}.json`)
@@ -336,6 +350,131 @@ class MissionEngine {
           continue
         }
 
+        // 3b. Deterministic multi-source timeline literature fetch (zero LLM tokens).
+        if (step.type === 'horizon_fetch') {
+          if (state.privacyLock === 'local-only') {
+            throw new Error('External research horizon fetch is blocked because this mission is locked to local-only privacy.')
+          }
+          if (typeof context.fetchHorizon !== 'function') {
+            throw new Error('Research horizon retrieval hook is unavailable in this MissionEngine context.')
+          }
+          state.nextStep = i
+          progress({ step: i + 1, total: mission.steps.length, name: step.name || 'Retrieve multi-source timeline corpus', agent: step.agent || 'research-horizon' })
+          const rawSources = state.fields?.sources ?? step.sources
+          const sources = Array.isArray(rawSources) ? rawSources : (typeof rawSources === 'string' && rawSources.trim() ? rawSources.split(/[,\s]+/).filter(Boolean) : undefined)
+          // Search terms an earlier step proposed (and the user could edit), one query per line.
+          const queries = step.queriesFrom
+            ? String(state.outputs[step.queriesFrom] || '').split(/\r?\n/).map(l => l.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').replace(/["`*]/g, '').trim()).filter(l => l && l.length <= 160 && !/:$/.test(l)).slice(0, 4)
+            : null
+          const horizon = await context.fetchHorizon({
+            topic: state.fields?.topic || state.input,
+            ...(queries?.length ? { queries } : {}),
+            ...(step.sort ? { sort: step.sort } : {}),
+            timeframe: state.fields?.timeframe || step.timeframe || '30d',
+            fromDate: state.fields?.fromDate || step.fromDate || null,
+            toDate: state.fields?.toDate || step.toDate || null,
+            sources,
+            maxPerSource: Number(state.fields?.maxPerSource || step.maxPerSource || 8),
+            projectId: state.projectId,
+            runId: state.id,
+            signal: controller.signal,
+          })
+          // Nothing found: ask for other search terms rather than let a model write a summary of no papers.
+          if (step.queriesFrom && horizon.counts?.total === 0) {
+            const failed = Object.entries(horizon.sourceStatus || {}).filter(([, v]) => v && v.ok === false).map(([k, v]) => `${k}: ${v.error}`)
+            state.status = 'needs-feedback'
+            state.pendingFeedback = {
+              stepIndex: i,
+              stepNumber: i + 1,
+              stepName: step.name || `Step ${i + 1}`,
+              feedbackKey: step.feedbackKey || 'user_feedback',
+              prompt: `No papers were found with these search terms.${failed.length ? ` Some sources could not be reached (${failed.join('; ')}).` : ''} Try fewer or broader words, one search per line.`,
+              editable: { key: step.queriesFrom, value: (queries || []).join('\n') },
+              fields: [],
+              canEscalate: false,
+            }
+            progress({ step: i + 1, total: mission.steps.length, name: state.pendingFeedback.stepName, awaitingFeedback: true, pendingFeedback: state.pendingFeedback })
+            return { runId: state.id, status: 'needs-feedback', pendingFeedback: state.pendingFeedback, history: state.history }
+          }
+          const formatted = horizon.formatted || String(horizon.summary || '')
+          const artifacts = Array.isArray(horizon.artifacts) ? horizon.artifacts : []
+          const verifiedArtifacts = artifacts.map(a => (typeof a === 'string' ? hashIfExists(a) : a))
+          state.outputs[step.outputKey || 'horizon_corpus'] = formatted
+          if (horizon.dateRange) state.outputs.horizon_window = `${horizon.dateRange.fromDate} to ${horizon.dateRange.toDate} (${horizon.dateRange.label})`
+          state.history.push({
+            step: step.name || 'Retrieve multi-source timeline corpus',
+            model: 'deterministic',
+            modelReason: 'Deterministic multi-source timeline retrieval across PubMed, OpenAlex, bioRxiv/medRxiv, and ClinicalTrials.gov (0 tokens).',
+            agent: step.agent || 'research-horizon',
+            skills: [],
+            resources: [],
+            usage: null,
+            tools: ['search_research_horizon'],
+            artifacts,
+            verifiedArtifacts,
+            validation: {
+              deterministic: true,
+              counts: horizon.counts || null,
+              dateRange: horizon.dateRange || null,
+              sourceStatus: horizon.sourceStatus || null,
+            },
+            output: formatted,
+            at: Date.now(),
+          })
+          state.nextStep = i + 1
+          progress({ step: i + 1, total: mission.steps.length, completed: true, name: step.name || `Step ${i + 1}` })
+          continue
+        }
+
+        // 3c. Deterministic citation verification & BibTeX/RIS export (zero LLM tokens).
+        if (step.type === 'citation_verify') {
+          if (state.privacyLock === 'local-only') {
+            throw new Error('External citation verification is blocked because this mission is locked to local-only privacy.')
+          }
+          if (typeof context.verifyCitations !== 'function') {
+            throw new Error('Citation verification hook is unavailable in this MissionEngine context.')
+          }
+          state.nextStep = i
+          progress({ step: i + 1, total: mission.steps.length, name: step.name || 'Verify citations deterministically', agent: step.agent || 'research-horizon' })
+          const sourceText = step.sourceOutput ? (state.outputs[step.sourceOutput] || '') : (state.history.at(-1)?.output || '')
+          const audit = await context.verifyCitations({
+            text: sourceText,
+            projectId: state.projectId,
+            runId: state.id,
+          })
+          const s = audit.summary || { total: 0, verified: 0, mismatch: 0, notFound: 0, errors: 0 }
+          const lines = [
+            `Deterministic Citation Audit (0 tokens): ${s.total} identifier(s) checked — ${s.verified} verified, ${s.mismatch} mismatch(es), ${s.notFound} not found, ${s.errors} lookup error(s).`,
+          ]
+          for (const r of audit.results || []) {
+            const label = r.status === 'verified' ? 'OK' : r.status.toUpperCase()
+            const detail = r.record ? `${r.record.title || ''} (${r.record.year || 'n.d.'})` : (r.issues || []).join(' ')
+            lines.push(`- [${label}] ${r.kind.toUpperCase()}: ${r.id} — ${detail}${r.status === 'mismatch' && r.issues?.length ? ` [Issues: ${r.issues.join(' ')}]` : ''}`)
+          }
+          const report = lines.join('\n')
+          const artifacts = Array.isArray(audit.artifacts) ? audit.artifacts : []
+          const verifiedArtifacts = artifacts.map(a => (typeof a === 'string' ? hashIfExists(a) : a))
+          state.outputs[step.outputKey || 'citation_audit'] = report
+          state.history.push({
+            step: step.name || 'Verify citations deterministically',
+            model: 'deterministic',
+            modelReason: 'Deterministic DOI/PMID/NCT verification against Crossref, PubMed, and ClinicalTrials.gov (0 tokens).',
+            agent: step.agent || 'research-horizon',
+            skills: [],
+            resources: [],
+            usage: null,
+            tools: ['verify_citations'],
+            artifacts,
+            verifiedArtifacts,
+            validation: { deterministic: true, summary: s },
+            output: report,
+            at: Date.now(),
+          })
+          state.nextStep = i + 1
+          progress({ step: i + 1, total: mission.steps.length, completed: true, name: step.name || `Step ${i + 1}` })
+          continue
+        }
+
         // 4. Standard model-backed step.
         const modelId = step.model || step.modelId || (step.agent ? 'auto' : null)
         const skills = Array.isArray(step.skills) ? step.skills.filter(s => typeof s === 'string') : (step.skill ? [step.skill] : [])
@@ -351,7 +490,9 @@ class MissionEngine {
         const prevWasCloud = state.history.length > 0 && state.history.at(-1).validation?.usedCloud === true
         progress({ step: i + 1, total: mission.steps.length, name: step.name || `Step ${i + 1}`, agent: step.agent || 'orchestrator', skills, escalated: escalateThisStep })
         const fieldSummary = Object.keys(state.fields || {}).length ? `\n\nUSER-SUPPLIED FIELDS:\n${JSON.stringify(state.fields, null, 2)}` : ''
-        const prompt = `${instruction}${fieldSummary}\n\n---\nPREVIOUS CONTEXT/OUTPUT:\n${state.history.at(-1)?.output || state.input}`
+        // Add the previous output only when the instruction doesn't already contain it: sending it twice fills a local model's window.
+        const previous = state.history.at(-1)?.output || state.input
+        const prompt = `${instruction}${fieldSummary}${previous && instruction.includes(previous) ? '' : `\n\n---\nPREVIOUS CONTEXT/OUTPUT:\n${previous}`}`
         const result = await this.executeStep(
           { ...step, modelId, skills, instruction, allowCloud: escalateThisStep ? true : step.allowCloud, escalateToCloud: escalateThisStep },
           prompt,
@@ -396,7 +537,9 @@ class MissionEngine {
             stepName: step.name || `Step ${i + 1}`,
             feedbackKey: step.feedbackKey || 'user_feedback',
             prompt: step.feedbackPrompt || 'Review the questions or outline above and provide your answers, adjustments, or approval to proceed.',
-            draftPreview: output,
+            draftPreview: step.editableOutput ? '' : output,
+            // The user can correct this step's output directly; the corrected text replaces it.
+            ...(step.editableOutput && step.outputKey ? { editable: { key: step.outputKey, value: output.trim() } } : {}),
             fields: [],
             canEscalate: state.privacyLock !== 'local-only',
           }

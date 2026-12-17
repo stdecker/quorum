@@ -29,7 +29,8 @@ function scalar(value) {
 
 // Parse the small, non-executable YAML subset used by Agent Skills frontmatter.
 function parseSkill(markdown) {
-  const match = String(markdown).match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n|$)/)
+  const clean = String(markdown).replace(/^\uFEFF/, '')
+  const match = clean.match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n|$)/)
   if (!match) throw new Error('SKILL.md needs YAML frontmatter delimited by --- lines')
   const lines = match[1].split(/\r?\n/), metadata = {}
   for (let i = 0; i < lines.length; i++) {
@@ -53,7 +54,7 @@ function parseSkill(markdown) {
   }
   if (typeof metadata.name !== 'string' || !metadata.name.trim()) throw new Error('SKILL.md frontmatter must define name')
   if (typeof metadata.description !== 'string' || !metadata.description.trim()) throw new Error('SKILL.md frontmatter must define description')
-  return { metadata, instructions: markdown.slice(match[0].length).trim() }
+  return { metadata, instructions: clean.slice(match[0].length).trim() }
 }
 
 function suggestSkills(skills, request, limit = 1) {
@@ -128,9 +129,13 @@ function buildSkillContext(skill, { request = '', readResource, maxChars = 8000,
   return { text, resources: resources.map(({ path, truncated }) => ({ path, truncated })), chars: text.length, instructionsTruncated }
 }
 
+function safeRealpath(target) {
+  try { return fs.realpathSync(target) } catch { return path.resolve(target) }
+}
+
 function stageSkillWorkspace(skill, { baseDir = os.tmpdir() } = {}) {
   if (!skill?.path || !Array.isArray(skill.files)) throw new Error('A discovered skill is required')
-  const sourceRoot = fs.realpathSync(skill.path)
+  const sourceRoot = safeRealpath(skill.path)
   fs.mkdirSync(baseDir, { recursive: true })
   const dir = fs.mkdtempSync(path.join(baseDir, 'quorum-skill-stage-'))
   let total = 0
@@ -138,7 +143,7 @@ function stageSkillWorkspace(skill, { baseDir = os.tmpdir() } = {}) {
     for (const rel of skill.files) {
       const safe = safeRelative(rel), source = path.resolve(sourceRoot, ...safe.split('/'))
       if (!within(sourceRoot, source) || !fs.existsSync(source)) continue
-      const actual = fs.realpathSync(source)
+      const actual = safeRealpath(source)
       if (!within(sourceRoot, actual) || !fs.statSync(actual).isFile()) throw new Error(`Skill file escapes its source directory: ${safe}`)
       const stat = fs.statSync(actual)
       if (stat.size > MAX_FILE_BYTES || total + stat.size > MAX_TOTAL_BYTES) throw new Error('Skill staging exceeds its size limit')
@@ -146,7 +151,7 @@ function stageSkillWorkspace(skill, { baseDir = os.tmpdir() } = {}) {
       const target = path.resolve(dir, ...safe.split('/'))
       if (!within(dir, target)) throw new Error(`Unsafe skill path: ${safe}`)
       fs.mkdirSync(path.dirname(target), { recursive: true })
-      fs.copyFileSync(actual, target, fs.constants.COPYFILE_EXCL)
+      fs.writeFileSync(target, fs.readFileSync(actual), { flag: 'wx' })
     }
     return { dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) }
   } catch (error) {
@@ -621,19 +626,23 @@ function listRelativeFiles(root) {
   return found
 }
 
-function listAvailableSkills({ roots = [], manager } = {}) {
+function listAvailableSkills({ roots = [], builtinRoots = [], manager } = {}) {
   const results = [], seen = new Set()
-  for (const root of roots) for (const dir of discoverLocalSkillDirs(root)) {
-    try {
-      const parsed = parseSkill(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8'))
-      const id = `${parsed.metadata.name}@${hash(fs.realpathSync(dir)).slice(0, 8)}`
-      if (seen.has(id)) continue
-      seen.add(id)
-      const files = listRelativeFiles(dir)
-      const item = { id, name: parsed.metadata.name, dir: path.basename(dir), description: parsed.metadata.description, path: dir, source: 'local', enabled: true, managed: false, dependencies: files.filter(file => DEPENDENCY_FILES.test(file)), files }
-      item.compatibility = skillCompatibility(item)
-      results.push(item)
-    } catch {}
+  const builtinSet = new Set((builtinRoots || []).map(r => safeRealpath(r)))
+  for (const root of roots) {
+    const isBuiltin = builtinSet.has(safeRealpath(root))
+    for (const dir of discoverLocalSkillDirs(root)) {
+      try {
+        const parsed = parseSkill(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8'))
+        const id = `${parsed.metadata.name}@${hash(safeRealpath(dir)).slice(0, 8)}`
+        if (seen.has(id)) continue
+        seen.add(id)
+        const files = listRelativeFiles(dir)
+        const item = { id, name: parsed.metadata.name, dir: path.basename(dir), description: parsed.metadata.description, path: dir, source: isBuiltin ? 'built-in' : 'local', enabled: true, managed: false, dependencies: files.filter(file => DEPENDENCY_FILES.test(file)), files }
+        item.compatibility = skillCompatibility(item)
+        results.push(item)
+      } catch {}
+    }
   }
   if (manager) for (const item of manager.listManaged()) {
     const registry = manager.registry()[item.id], version = registry.versions.find(v => v.version === registry.currentVersion)

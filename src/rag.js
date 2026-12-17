@@ -356,7 +356,6 @@ class LocalLibrary {
     }
 
     let vectorDim = prev.vectorDim || 0
-    let usedEmbeddings = false
     let embedWarning = null
     let newVecs = []
 
@@ -367,13 +366,10 @@ class LocalLibrary {
         newVecs = await runEmbed(newChunks.map(c => `${c.fileName} (${c.locator})\n${c.text}`))
         if (newVecs.length && newVecs[0]?.length) {
           vectorDim = newVecs[0].length
-          usedEmbeddings = true
         }
       } catch (e) {
         embedWarning = `Embedded search unavailable (${e.message}); indexed for fast local keyword search.`
       }
-    } else if (vectorDim > 0 && keptRecords.every(r => r.vec && r.vec.length === vectorDim)) {
-      usedEmbeddings = true
     }
 
     // If embeddings became available for new chunks but old chunks lacked vectors (or dim changed), re-embed kept chunks too.
@@ -385,7 +381,6 @@ class LocalLibrary {
       if (needsKeptEmbed && keptRecords.length) {
         try {
           keptVecs = await runEmbed(keptRecords.map(r => `${r.chunk.fileName} (${r.chunk.locator})\n${r.chunk.text}`))
-          usedEmbeddings = true
         } catch (e) {
           vectorDim = 0
           embedWarning = `Partial embedding mismatch (${e.message}); using lexical index.`
@@ -396,7 +391,6 @@ class LocalLibrary {
         let offset = 0
         for (const v of keptVecs) { packed.set(v, offset); offset += vectorDim }
         for (const v of newVecs) { packed.set(v, offset); offset += vectorDim }
-        usedEmbeddings = true
       } else {
         vectorDim = 0
       }

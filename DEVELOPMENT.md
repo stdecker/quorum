@@ -12,7 +12,7 @@ Implementation order follows the product guidance: (1) secure tools, (2) cost-aw
 
 ## Current architecture
 
-- Electron main process owns chat/settings/project persistence, provider calls, dialogs, and notifications (`src/main.js`).
+- Electron main process owns chat/settings/project persistence, provider calls, dialogs, and notifications (`src/main.js`, with Auto in `src/auto_mode.js`, slides in `src/decks.js`, and the window's requests by area in `src/ipc/`). The teaching tools are in `src/teaching/`, and the window's scripts in `src/renderer/` load in the order listed in `index.html`.
 - A narrow context-isolated preload bridge exposes IPC to a vanilla JavaScript renderer (`src/preload.js`, `src/renderer`).
 - Provider adapters support Ollama HTTP and Claude, Gemini, and Codex command-line tools (`src/backends.js`).
 - Local models use `src/localtools.js` for filesystem, command, and optional web operations; Claude and CLI providers use their own native tool surfaces.
@@ -193,3 +193,35 @@ Provider tool protocols remain partly provider-specific: Ollama uses Quorum's ce
 
 - Live end-to-end GitHub API browsing/update checking against the user's live GitHub account, live local Ollama rubric grading across real student files, and Electron BrowserWindow GUI tests remain manual/unverified in this deterministic run (mocked/synthetic fixtures verify all logic).
 - Canvas LMS integration remains a later institution-authorized capability; instructors manually review and upload finalized CSV grades.
+
+## 2026-12-15 Research Horizon Scout agent & multi-source timeline advances workflow
+
+### Verified in this increment
+
+- **Multi-source deterministic timeline retrieval ([citations.js](src/citations.js)):**
+  - Added `resolveDateRange` and `inferTimeframeFromText` supporting relative lookback windows (`7d`, `30d`/`1m`, `90d`/`3m`, `6m`, `1y`, etc.) and explicit `YYYY-MM-DD..YYYY-MM-DD` ranges.
+  - Upgraded `searchPubMed` with publication date-range filtering (`mindate`/`maxdate`/`datetype=pdat`), date sorting, and optional PubMed `efetch` XML structured abstract parsing (`parsePubMedXmlAbstracts`).
+  - Upgraded `searchClinicalTrials` with ClinicalTrials.gov API v2 `filter.advanced` date-range filtering (`LastUpdatePostDate`, `StartDate`, `ResultsFirstPostDate`, `StudyFirstPostDate`), `hasResults`, brief summaries, primary outcomes, and interventions.
+  - Added `searchOpenAlex` (with date-range filtering, citation counts, open-access status, preprint detection, and `reconstructOpenAlexAbstract`) and `searchPreprints` (bioRxiv & medRxiv REST APIs with local keyword scoring, version deduplication, explicit `peerReviewed: false` tagging, and a recent-window cap on long lookbacks to keep scans fast and fresh).
+  - Added `searchResearchHorizon` and `formatHorizonCorpusForPrompt` to query all selected sources in parallel, record per-source status (tolerating partial transient errors), deduplicate by normalized DOI and title (preferring peer-reviewed metadata and richest abstracts), separate `peerReviewed`, `preprints`, and `clinicalTrials`, export BibTeX/RIS, and strictly block execution when `privacyPolicy === 'local-only'`.
+- **Dedicated `research-horizon` agent & upgraded `literature-researcher` ([agents.js](src/agents.js)):**
+  - Added the 11th built-in provider-independent agent `research-horizon` ("Research horizon scout") tailored to high-signal timeline advances synthesis (not an exhaustive literature review), with low-friction review policy (`riskLevel: 'low'`, `independentReview: false`), `defaultBudget: { maxCalls: 6, maxCloudCalls: 1 }`, and a `citation-traceability` output validation check.
+  - Upgraded `literature-researcher` to include `search_library`, `search_research_horizon`, `search_pubmed`, `search_openalex`, `search_preprints`, `search_clinical_trials`, and `verify_citations` in `allowedTools`.
+- **Scoped tools, 0-token Mission Engine steps, Guided Workflow & UI ([localtools.js](src/localtools.js), [mission_engine.js](missions/mission_engine.js), [workflows.js](src/workflows.js), [main.js](src/main.js), [preload.js](src/preload.js), [app.js](src/renderer/app.js)):**
+  - Exposed `search_research_horizon`, `search_openalex`, `search_preprints`, and upgraded `search_pubmed`/`search_clinical_trials` in `localtools.js` (web-gated and `local-only` privacy-enforced) and via preload IPC (`citations:openalex`, `citations:preprints`, `citations:horizon`).
+  - Added deterministic 0-token Mission Engine step types `horizon_fetch` and `citation_verify` with SHA-256 verified JSON/BibTeX/RIS artifact output and `local-only` privacy enforcement.
+  - Seeded the `research-horizon-brief` Guided Workflow (**Retrieve Multi-Source Timeline Corpus [0 tokens] → Local Triage & Scope Check [pauses for feedback + optional single-step cloud escalation] → Synthesize Direct Research Advances Brief → Deterministic Citation Audit & Reference Export [0 tokens]**).
+  - Added timeframe/custom-date and source selectors (`supportsHorizon`) plus a one-click **Save brief to Obsidian** action on completed runs in the Missions modal.
+- **Built-in `research-horizon` skill, `/` slash menu integration, and mission model-selection fix ([src/builtin-skills/research-horizon/SKILL.md](src/builtin-skills/research-horizon/SKILL.md), [backends.js](src/backends.js), [skills.js](src/skills.js), [orchestration.js](src/orchestration.js), [main.js](src/main.js), [app.js](src/renderer/app.js)):**
+  - Bundled `src/builtin-skills/research-horizon/SKILL.md` (pure Markdown, zero scripts) as an always-available built-in skill discovered in `B.listSkills()` and staged with ASAR-safe `readFileSync`/`writeFileSync` + `safeRealpath` in `skills.js`. Mapped `/horizon` skill names to `research-horizon` in `agentForSkill`.
+  - Exposed both **Skills** (including `research-horizon`) and **Guided workflows** (including `Research Horizon: Recent Advances & Signals Brief`) inside the chat `/` slash menu so typing `/horizon` can either attach the skill in chat or jump directly into the guided workflow with prefilled input.
+  - Fixed a mission-routing bug (`selectMissionModel` in `orchestration.js` + `main.js`) where `suggestSkills` and `asksToRunSkillScripts` scanned substituted Step 1 literature abstracts (`{{horizon_corpus}}`), false-positively matched unrelated script-bearing local skills (e.g., `conference-abstract` / `respirometry`), and filtered out all models under `safe` permissions. Mission steps now match skills/script intent only against the unexpanded step template, only enforce `canRunSkillScripts` when explicitly required (`requireScriptExecution` or `agent.permissions.requiresCommandExecution`), and fall back to live available non-embedding models in `modelCache` if `autoLadder` contains stale IDs.
+- **Verification:**
+  - `node --test test/orchestration.test.js test/agents.test.js test/citations.test.js test/guided_workflows.test.js test/localtools.test.js test/mission.test.js`: **32 passed, 0 failed, 1 skipped** (Windows symlink test skipped without symlink privilege).
+  - `node --check` passed on all modified JS files (`src/citations.js`, `src/agents.js`, `src/localtools.js`, `src/workflows.js`, `src/orchestration.js`, `src/backends.js`, `src/skills.js`, `missions/mission_engine.js`, `src/main.js`, `src/preload.js`, `src/renderer/app.js`); `git diff --check` passed.
+  - Note: Full `npm test` inside the restricted sandbox passed 77/82 (2 skipped) prior to the follow-up tests, with 3 unrelated pre-existing sandbox failures (`scientific.test.js` lacking sandboxed Python PATH and `skills.test.js` MSYS `sh.exe` sandbox restriction).
+
+### Remaining limitations
+
+- Live network calls against PubMed, OpenAlex, bioRxiv/medRxiv, and ClinicalTrials.gov and interactive Electron GUI testing of the Missions modal horizon controls have not been executed in this deterministic run (mocked HTTP fixtures verify URL construction, XML/JSON parsing, deduplication, error tolerance, and workflow steps).
+- Recurring saved "Watch Topics" with automatic delta runs (`lastRunDate`) remain a potential follow-up feature.

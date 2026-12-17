@@ -14,6 +14,7 @@ function recoverInterruptedChat(chat) {
   for (const message of chat.messages) {
     if (message.pending) { message.pending = false; message.stopped = true; message.paused = true; message.error = 'Interrupted when Quorum closed.' }
     delete message.awaiting
+    if (message.compare?.pending) { message.compare.pending = false; message.compare.stopped = true; message.compare.error = 'Interrupted when Quorum closed.' }
     for (const answer of message.answers || []) if (answer.pending) {
       answer.pending = false; answer.stopped = true; answer.paused = true; answer.error = 'Interrupted when Quorum closed.'
     }

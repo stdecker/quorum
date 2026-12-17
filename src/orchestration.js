@@ -30,6 +30,16 @@ function enforcePrivacyPolicy({ project = null, settings = null, modelInfo = nul
   return { allowed: true, policy }
 }
 
+// What Auto does before sending to a cloud model: 'allow', 'deny' or 'ask'. A project's own setting beats the global one;
+// "Ask before cloud" asks once per chat, or every time when the global setting is "ask every time".
+function cloudDecision({ project = null, settings = null, chatOK = false } = {}) {
+  const mode = settings?.autoCloud
+  if (mode === 'never' || project?.privacyPolicy === 'local-only') return 'deny'
+  if (project?.privacyPolicy === 'allow-cloud') return 'allow'
+  if (mode === 'always' && project?.privacyPolicy !== 'ask-before-cloud') return 'allow'
+  return mode !== 'ask' && chatOK ? 'allow' : 'ask'
+}
+
 function mergeBudgets(...budgets) {
   const keys = ['maxCalls', 'maxTokens', 'maxCloudCalls', 'maxCostUsd', 'maxExecutionMs']
   const merged = {}
@@ -158,16 +168,99 @@ function createExecutionLedger() {
   }
 }
 
+function selectMissionModel({
+  candidates = [],
+  fallbackModels = [],
+  requestedAuto = true,
+  effectiveProject = null,
+  settings = {},
+  agent = {},
+  step = {},
+  scriptSkill = null,
+  permission = {},
+  availableRuntimes = [],
+  capabilitiesFn = null,
+} = {}) {
+  const privacy = effectivePrivacyPolicy(effectiveProject, settings)
+  const cloudAllowed = privacy !== 'local-only'
+    && (step.allowCloud === true || step.escalateToCloud === true || privacy === 'allow-cloud')
+    && agent.escalationPolicy?.allowCloud !== false
+
+  const seen = new Set()
+  const pool = []
+  const push = m => {
+    if (!m || !m.id || seen.has(m.id)) return
+    seen.add(m.id)
+    pool.push(m)
+  }
+  for (const m of candidates || []) push(m)
+  if (requestedAuto && Array.isArray(fallbackModels) && fallbackModels.length) {
+    const locals = fallbackModels.filter(m => m && m.kind === 'ollama' && !m.hidden && !m.embedding)
+    const clouds = fallbackModels.filter(m => m && !['ollama', 'auto', 'missing'].includes(m.kind) && !m.hidden && !m.embedding)
+    for (const m of [...locals, ...clouds]) push(m)
+  }
+
+  const baseEligible = pool.filter(candidate => {
+    if (!candidate || candidate.kind === 'missing' || candidate.kind === 'auto' || candidate.embedding) return false
+    if (!enforcePrivacyPolicy({ project: effectiveProject, settings, modelInfo: candidate }).allowed) return false
+    if (!cloudAllowed && candidate.kind !== 'ollama') return false
+    return true
+  })
+
+  const mustRunScripts = !!scriptSkill && (step.requireScriptExecution === true || agent.permissions?.requiresCommandExecution === true)
+  let suitable = baseEligible
+  let scriptExecutionFallback = false
+  if (mustRunScripts && typeof capabilitiesFn === 'function') {
+    const scriptCapable = baseEligible.filter(candidate => capabilitiesFn(candidate, {
+      folderAccess: candidate.kind === 'ollama' ? !!settings.fileAccess?.local : !!settings.fileAccess?.cloud,
+      permission,
+      skill: scriptSkill,
+      availableRuntimes,
+    }).canRunSkillScripts)
+    if (scriptCapable.length) suitable = scriptCapable
+    else if (step.requireScriptExecution === true) suitable = []
+    else scriptExecutionFallback = true
+  }
+
+  if (step.escalateToCloud && cloudAllowed) {
+    const cloudOnly = suitable.filter(c => c.kind !== 'ollama')
+    if (cloudOnly.length) suitable = cloudOnly
+  }
+
+  // A step can ask for the strongest model on this PC (the last local one in the Auto list) instead of the quickest.
+  const strongLocal = requestedAuto && step.tier === 'strong' && !step.escalateToCloud
+    ? (candidates || []).filter(m => m?.kind === 'ollama' && suitable.includes(m)).at(-1) : null
+  const info = strongLocal || suitable[0] || null
+  let error = null
+  if (!info) {
+    const availableCount = pool.filter(m => m && m.kind !== 'missing' && m.kind !== 'auto' && !m.embedding).length
+    if (mustRunScripts && baseEligible.length) {
+      error = `Skill "${scriptSkill.name}" requires script execution permission/runtime that no enabled model currently has for ${agent.name || 'this step'}.`
+    } else if (!availableCount) {
+      error = `No local Ollama or cloud models are currently available for ${agent.name || 'this step'}. Start Ollama or connect a cloud provider in Settings.`
+    } else if (!cloudAllowed) {
+      error = `No local model is available for ${agent.name || 'this step'} under privacy (${privacy}). Start a local Ollama model or allow cloud use.`
+    } else {
+      error = requestedAuto
+        ? `No available model meets the mission step's privacy (${privacy}) and tool requirements for ${agent.name || 'this step'}.`
+        : `Mission model "${step.modelId}" is unavailable or blocked by privacy (${privacy}) / tool requirements.`
+    }
+  }
+  return { info, suitable, privacy, cloudAllowed, scriptExecutionFallback, error }
+}
+
 module.exports = {
   VALID_PRIVACY_POLICIES,
   effectivePrivacyPolicy,
   enforcePrivacyPolicy,
+  cloudDecision,
   estimateTokens,
   mergeBudgets,
   accumulateUsage,
   ResourceBudget,
   selectInitialResource,
   selectReviewer,
+  selectMissionModel,
   shouldIndependentlyReview,
   createExecutionLedger,
 }

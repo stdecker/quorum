@@ -3,6 +3,7 @@ const assert = require('node:assert/strict')
 const {
   effectivePrivacyPolicy,
   enforcePrivacyPolicy,
+  cloudDecision,
   ResourceBudget,
   mergeBudgets,
   accumulateUsage,
@@ -72,4 +73,15 @@ test('cumulative project resource budgets persist across tasks without colliding
   assert.equal(b3.canStart({ modelId: localModel.id, isCloud: false, inputTokens: 10, outputTokens: 10 }).allowed, false)
   assert.equal(estimateTokens('abcd'.repeat(10)), 10)
   assert.equal(mergeBudgets({ maxCalls: '' }, { maxCalls: 4 }).maxCalls, 4)
+})
+
+test('a project set to ask before cloud asks even when the global setting is always', () => {
+  const ask = { privacyPolicy: 'ask-before-cloud' }
+  assert.equal(cloudDecision({ project: ask, settings: { autoCloud: 'always' } }), 'ask')
+  assert.equal(cloudDecision({ project: ask, settings: { autoCloud: 'always' }, chatOK: true }), 'allow')
+  assert.equal(cloudDecision({ project: ask, settings: { autoCloud: 'ask' }, chatOK: true }), 'ask')
+  assert.equal(cloudDecision({ project: null, settings: { autoCloud: 'always' } }), 'allow')
+  assert.equal(cloudDecision({ project: { privacyPolicy: 'allow-cloud' }, settings: { autoCloud: 'chat' } }), 'allow')
+  assert.equal(cloudDecision({ project: { privacyPolicy: 'allow-cloud' }, settings: { autoCloud: 'never' } }), 'deny')
+  assert.equal(cloudDecision({ project: { privacyPolicy: 'local-only' }, settings: { autoCloud: 'always' } }), 'deny')
 })

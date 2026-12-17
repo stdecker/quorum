@@ -1,6 +1,10 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const { ResourceBudget, mergeBudgets, selectInitialResource, selectReviewer, shouldIndependentlyReview, createExecutionLedger } = require('../src/orchestration')
+const { ResourceBudget, mergeBudgets, selectInitialResource, selectReviewer, selectMissionModel, shouldIndependentlyReview, createExecutionLedger } = require('../src/orchestration')
+const { modelCapabilities } = require('../src/capabilities')
+const { getAgent } = require('../src/agents')
+const B = require('../src/backends')
+const { stageSkillWorkspace } = require('../src/skills')
 const { fastRoute, deterministicCheck } = require('../src/auto')
 
 const local = { id: 'ollama:small', kind: 'ollama', tools: true }
@@ -84,4 +88,89 @@ test('fastRoute and deterministicCheck avoid unnecessary router LLM calls and VR
   assert.equal(truncated.retrySameModel, false)
 
   assert.equal(deterministicCheck('Cardiac output equals heart rate times stroke volume.', { folders: true, toolLog: '' }).adequate, true)
+})
+
+test('selectMissionModel ignores unrelated script skills for non-command agents, falls back from stale autoLadder entries, and honors escalation/privacy', () => {
+  const horizonAgent = getAgent('research-horizon')
+  const scriptSkill = { name: 'conference-abstract', files: ['SKILL.md', 'scripts/count.py'] }
+  const safePerm = { full: false, commands: [] }
+  const settings = { autoCloud: 'always', fileAccess: { local: true, cloud: true } }
+
+  // Regression: allow-cloud + safe permissions + script-bearing skill must NOT block research-horizon!
+  const sel = selectMissionModel({
+    candidates: [local, cloud],
+    requestedAuto: true,
+    settings,
+    agent: horizonAgent,
+    step: { name: 'Local Triage', modelId: 'auto' },
+    scriptSkill,
+    permission: safePerm,
+    availableRuntimes: [],
+    capabilitiesFn: modelCapabilities,
+  })
+  assert.equal(sel.info.id, local.id)
+  assert.equal(sel.error, null)
+
+  // Stale autoLadder entries fall back to live available models (local first, then cloud).
+  const staleFallback = selectMissionModel({
+    candidates: [{ id: 'ollama:removed', kind: 'missing' }],
+    fallbackModels: [{ id: 'ollama:embed', kind: 'ollama', embedding: true }, cloud, local],
+    requestedAuto: true,
+    settings,
+    agent: horizonAgent,
+    step: { modelId: 'auto' },
+  })
+  assert.equal(staleFallback.info.id, local.id)
+
+  // Single-step cloud escalation picks cloud when allowed, and local-only blocks cloud.
+  const escalated = selectMissionModel({
+    candidates: [local, cloud],
+    requestedAuto: true,
+    settings,
+    agent: horizonAgent,
+    step: { modelId: 'auto', escalateToCloud: true },
+  })
+  assert.equal(escalated.info.id, cloud.id)
+
+  const blocked = selectMissionModel({
+    candidates: [cloud],
+    requestedAuto: true,
+    effectiveProject: { name: 'Private', privacyPolicy: 'local-only' },
+    settings,
+    agent: horizonAgent,
+    step: { modelId: 'auto', escalateToCloud: true },
+  })
+  assert.equal(blocked.info, null)
+  assert.match(blocked.error, /local-only/i)
+
+  // Explicit requireScriptExecution still enforces script capability checks.
+  const strict = selectMissionModel({
+    candidates: [local, cloud],
+    requestedAuto: true,
+    settings,
+    agent: horizonAgent,
+    step: { modelId: 'auto', requireScriptExecution: true },
+    scriptSkill,
+    permission: safePerm,
+    availableRuntimes: [],
+    capabilitiesFn: modelCapabilities,
+  })
+  assert.equal(strict.info, null)
+  assert.match(strict.error, /requires script execution/)
+})
+
+test('built-in research-horizon skill is discovered, marked built-in, and stages cleanly with zero scripts', () => {
+  const skills = B.listSkills()
+  const horizon = skills.find(s => s.name === 'research-horizon')
+  assert.ok(horizon, 'Expected built-in research-horizon skill to be discovered')
+  assert.equal(horizon.source, 'built-in')
+  assert.equal(horizon.enabled, true)
+  const ctx = B.skillContext(horizon.id, { request: 'wearable SpO2 past 30 days' })
+  assert.match(ctx.text, /search_research_horizon/)
+  const staged = stageSkillWorkspace(horizon)
+  try {
+    assert.ok(staged.dir)
+  } finally {
+    staged.cleanup()
+  }
 })
